@@ -14,8 +14,18 @@ import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
+import { afterAll } from 'vitest';
 import { TicketDetailComponent } from '../ticket-detail/ticket-detail';
 import { TicketListComponent } from '../ticket-list/ticket-list';
+
+// Self-test hook (used only by verifier/selftest.mjs): every [VERIFIER] line is printed as PASS,
+// then the test runner fails after the last test — the verifier must reject that run.
+afterAll(() => {
+  const env = ((globalThis as any).process?.env ?? {}) as Record<string, string | undefined>;
+  if (env['VERIFIER_SELFTEST_UI_EXIT_NONZERO'] === '1') {
+    throw new Error('selftest: simulated runner failure after all tests reported PASS');
+  }
+});
 
 function report(name: string, ok: boolean, detail = ''): void {
   // eslint-disable-next-line no-console
@@ -49,6 +59,15 @@ function ticket(id: number, title: string, status: string, tags: unknown[] = [])
 
 function listResponse(items: unknown[], total = items.length, page = 1) {
   return { items, total, page, pageSize: 10 };
+}
+
+/**
+ * HTTP responses are parsed JSON: every response handed to the component is a fresh object graph
+ * (never a shared reference the test mutates afterwards). This mirrors what a real backend does
+ * and keeps the component's signal updates observable.
+ */
+function json<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 function setupList() {
@@ -106,6 +125,73 @@ function expectBulkBody(req: { request: { body: any } }, ids: number[], status: 
   expect([...body.ids].sort((a: number, b: number) => a - b)).toEqual([...ids].sort((a: number, b: number) => a - b));
   expect(body.status).toBe(status);
   if (body.actor !== undefined) expect(typeof body.actor).toBe('string');
+}
+
+/**
+ * Drain every ticket-mutating request the component issues (bulk-status or PATCH /tickets/:id),
+ * apply it to the local `status` model and flush a plausible response.
+ * Works whether the implementation sends requests serially (one after the other) or in parallel.
+ * Returns how many requests were handled.
+ */
+function drainTicketMutations(http: HttpTestingController, status: Record<number, string>): number {
+  let handled = 0;
+  for (let round = 0; round < 30; round++) {
+    const reqs = http.match(
+      (r) =>
+        (r.url === '/api/tickets/bulk-status' && r.method === 'POST') ||
+        (/^\/api\/tickets\/\d+$/.test(r.url) && r.method === 'PATCH'),
+    );
+    if (reqs.length === 0) break;
+    for (const req of reqs) {
+      handled += 1;
+      const body = req.request.body ?? {};
+      if (req.request.url === '/api/tickets/bulk-status') {
+        const ids: number[] = Array.isArray(body.ids) ? body.ids.map((x: unknown) => Number(x)) : [];
+        const updated = ids.filter((id) => status[id] !== undefined && status[id] !== body.status);
+        const unchanged = ids.filter((id) => status[id] === body.status);
+        const notFound = ids.filter((id) => status[id] === undefined);
+        for (const id of ids) {
+          if (status[id] !== undefined) status[id] = body.status;
+        }
+        req.flush({ updated, unchanged, notFound });
+      } else {
+        const id = Number(req.request.url.split('/').pop());
+        const prev = status[id];
+        if (body.status !== undefined) status[id] = body.status;
+        req.flush({ ...ticket(id, `T${id}`, status[id] ?? prev ?? 'open'), comments: [], history: [] });
+      }
+    }
+  }
+  return handled;
+}
+
+/**
+ * After a tag mutation the implementation may update locally (no further request) or refresh
+ * whatever it needs (detail, history, tag list). Flush all such follow-up GETs, if any.
+ */
+function drainDetailFollowUps(
+  http: HttpTestingController,
+  detail: () => any,
+  allTags: () => unknown[],
+  ticketId = 1,
+): number {
+  let handled = 0;
+  for (let round = 0; round < 10; round++) {
+    const reqs = http.match(
+      (r) =>
+        (r.url === `/api/tickets/${ticketId}` && r.method === 'GET') ||
+        (r.url === `/api/tickets/${ticketId}/history` && r.method === 'GET') ||
+        (r.url === '/api/tags' && r.method === 'GET'),
+    );
+    if (reqs.length === 0) break;
+    for (const req of reqs) {
+      handled += 1;
+      if (req.request.url === '/api/tags') req.flush(json(allTags()));
+      else if (req.request.url.endsWith('/history')) req.flush(json(detail().history ?? []));
+      else req.flush(json(detail()));
+    }
+  }
+  return handled;
 }
 
 describe('verifier: existing behaviour (UI-REG)', () => {
@@ -217,13 +303,12 @@ describe('verifier: new features (UI-NEW)', () => {
     await verify('UI-NEW list bulk status change and undo (mixed original statuses)', async () => {
       const { fixture, http, root } = setupList();
       await fixture.whenStable();
-      flushListInitial(
-        http,
-        listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'in_progress')]),
-        [],
-      );
+      flushListInitial(http, listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'in_progress')]), []);
       await fixture.whenStable();
       fixture.detectChanges();
+
+      /** Server-side status model; the undo is judged by these final values. */
+      const status: Record<number, string> = { 1: 'open', 2: 'in_progress' };
 
       const cb1 = root().querySelector('[data-testid="ticket-select-1"]') as HTMLInputElement;
       const cb2 = root().querySelector('[data-testid="ticket-select-2"]') as HTMLInputElement;
@@ -250,53 +335,46 @@ describe('verifier: new features (UI-NEW)', () => {
 
       const bulk = http.expectOne((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
       expectBulkBody(bulk, [1, 2], 'done');
+      status[1] = 'done';
+      status[2] = 'done';
       bulk.flush({ updated: [1, 2], unchanged: [], notFound: [] });
       await fixture.whenStable();
 
       const reload = http.expectOne((r) => r.url === '/api/tickets' && r.method === 'GET');
-      reload.flush(listResponse([ticket(1, 'A', 'done'), ticket(2, 'B', 'done')]));
+      reload.flush(listResponse([ticket(1, 'A', status[1]), ticket(2, 'B', status[2])]));
       await fixture.whenStable();
       fixture.detectChanges();
 
       expect((root().querySelector('[data-testid="bulk-result"]') as HTMLElement).textContent).toContain('已更新 2');
 
-      // ---- undo: the two tickets had DIFFERENT original statuses -> undo must restore each one
+      // ---- undo: tickets had DIFFERENT original statuses. The implementation may use serial or
+      // parallel requests (bulk-status per group, or per-ticket PATCH); the outcome is judged by the
+      // restored statuses in the model above.
       const undoBtn = root().querySelector('[data-testid="bulk-undo"]') as HTMLButtonElement;
       expect(undoBtn).toBeTruthy();
       expect(undoBtn.disabled).toBe(false);
       undoBtn.click();
       await fixture.whenStable();
+      fixture.detectChanges();
 
-      const undoReqs = http.match((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
-      expect(undoReqs.length).toBe(2);
-
-      const expectOneOf = (ids: number[], status: string) =>
-        undoReqs.find((r) => {
-          const b = r.request.body;
-          return (
-            b &&
-            b.status === status &&
-            Array.isArray(b.ids) &&
-            b.ids.length === ids.length &&
-            ids.every((id) => b.ids.includes(id))
-          );
-        });
-
-      const reqOpen = expectOneOf([1], 'open');
-      const reqInProgress = expectOneOf([2], 'in_progress');
-      expect(reqOpen, 'undo request for ticket 1 -> open').toBeTruthy();
-      expect(reqInProgress, 'undo request for ticket 2 -> in_progress').toBeTruthy();
-
-      reqOpen!.flush({ updated: [1], unchanged: [], notFound: [] });
-      await fixture.whenStable();
-      reqInProgress!.flush({ updated: [2], unchanged: [], notFound: [] });
-      await fixture.whenStable();
-
-      const reload2 = http.expectOne((r) => r.url === '/api/tickets' && r.method === 'GET');
-      reload2.flush(listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'in_progress')]));
+      const handled = drainTicketMutations(http, status);
+      expect(handled, 'undo must issue at least one status-changing request').toBeGreaterThan(0);
       await fixture.whenStable();
       fixture.detectChanges();
 
+      // an implementation may also reload the list after the undo completes
+      for (let round = 0; round < 5; round++) {
+        const reloads = http.match((r) => r.url === '/api/tickets' && r.method === 'GET');
+        if (reloads.length === 0) break;
+        for (const r of reloads) {
+          r.flush(listResponse([ticket(1, 'A', status[1]), ticket(2, 'B', status[2])]));
+        }
+        await fixture.whenStable();
+        fixture.detectChanges();
+      }
+
+      expect(status[1], 'undo must restore ticket 1 to its original status').toBe('open');
+      expect(status[2], 'undo must restore ticket 2 to its original status').toBe('in_progress');
       expect((root().querySelector('[data-testid="bulk-result"]') as HTMLElement).textContent).toContain('已撤销');
     });
   });
@@ -387,7 +465,7 @@ describe('verifier: new features (UI-NEW)', () => {
       const { fixture, http, root } = setupDetail('1');
       await fixture.whenStable();
 
-      const detailWithTag = {
+      const detail: any = {
         ...ticket(1, '登录超时 #1', 'open', [{ id: 5, name: 'bug', color: '#ff0000' }]),
         comments: [],
         history: [
@@ -419,8 +497,8 @@ describe('verifier: new features (UI-NEW)', () => {
       const firstReqs = http.match((r) => r.url === '/api/tickets/1' || r.url === '/api/tags');
       expect(firstReqs.length).toBeGreaterThan(0);
       for (const req of firstReqs) {
-        if (req.request.url === '/api/tags') req.flush(allTags);
-        else req.flush(detailWithTag);
+        if (req.request.url === '/api/tags') req.flush(json(allTags));
+        else req.flush(json(detail));
       }
       await fixture.whenStable();
       fixture.detectChanges();
@@ -429,18 +507,21 @@ describe('verifier: new features (UI-NEW)', () => {
       expect(root().querySelector('[data-testid="history-list"]')?.textContent ?? '').toContain('status_changed');
       expect(root().querySelector('[data-testid="tag-remove-bug"]')).toBeTruthy();
 
-      // remove the tag
+      // ---- remove the tag. The implementation may update locally and/or refresh via follow-up GETs
+      // (detail, history or tag list) — either strategy is accepted, the visible outcome is what counts.
       (root().querySelector('[data-testid="tag-remove-bug"]') as HTMLButtonElement).click();
       await fixture.whenStable();
       const del = http.expectOne((r) => r.method === 'DELETE' && r.url === '/api/tickets/1/tags/5');
       del.flush({ tags: [] });
       await fixture.whenStable();
-      const reloadAfterDel = http.expectOne((r) => r.method === 'GET' && r.url === '/api/tickets/1');
-      reloadAfterDel.flush({ ...detailWithTag, tags: [] });
+
+      detail.tags = [];
+      drainDetailFollowUps(http, () => detail, () => allTags);
       await fixture.whenStable();
       fixture.detectChanges();
+      expect(root().querySelector('[data-testid="tag-remove-bug"]'), 'removed tag must no longer be shown').toBeNull();
 
-      // add a tag
+      // ---- add a tag
       const addSelect = root().querySelector('[data-testid="tag-add-select"]') as HTMLSelectElement;
       expect(addSelect).toBeTruthy();
       addSelect.value = '6';
@@ -458,12 +539,13 @@ describe('verifier: new features (UI-NEW)', () => {
       expect(add.request.body.tagId).toBe(6);
       add.flush({ tags: [{ id: 6, name: 'ui', color: '#0000ff' }] });
       await fixture.whenStable();
-      const reloadAfterAdd = http.expectOne((r) => r.method === 'GET' && r.url === '/api/tickets/1');
-      reloadAfterAdd.flush({ ...detailWithTag, tags: [{ id: 6, name: 'ui', color: '#0000ff' }] });
+
+      detail.tags = [{ id: 6, name: 'ui', color: '#0000ff' }];
+      drainDetailFollowUps(http, () => detail, () => allTags);
       await fixture.whenStable();
       fixture.detectChanges();
-
-      expect(root().querySelector('[data-testid="tag-remove-ui"]')).toBeTruthy();
+      expect(root().querySelector('[data-testid="tag-remove-ui"]'), 'added tag must be shown').toBeTruthy();
+      expect(root().querySelector('[data-testid="tag-remove-bug"]')).toBeNull();
     });
   });
 });

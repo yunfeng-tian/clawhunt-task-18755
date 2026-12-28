@@ -1,5 +1,5 @@
 {
-  "policy_version": "verifier-manifest-v2",
+  "policy_version": "verifier-manifest-v3",
   "api": {
     "reg": [
       "REG health endpoint",
@@ -40,5 +40,14 @@
       "UI-NEW selection is cleared on page change and filter change",
       "UI-NEW detail shows tags and history, adds and removes a tag"
     ]
+  },
+  "unit": {
+    "tests": [
+      "UNIT-BACKEND seeds 60 tickets with a deterministic total",
+      "UNIT-BACKEND filters by status and by q, and paginates",
+      "UNIT-BACKEND creates, updates, comments and deletes a ticket",
+      "UNIT-FRONTEND existing unit tests"
+    ],
+    "frontendCount": 2
   }
 }

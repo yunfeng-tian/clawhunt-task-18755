@@ -15,8 +15,16 @@
  * New-feature tests create their own tickets and tags through the public API instead of
  * relying only on the fixed seed data (seed data is used for the regression baseline).
  */
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+
+// Self-test hook: lets selftest.mjs simulate "the test program printed every PASS result and then
+// died abnormally" — the verifier must reject that run (exit code 3, summary/plan missing).
+after(() => {
+  if (process.env.VERIFIER_SELFTEST_CRASH_AFTER_ALL_PASS === '1') {
+    process.exit(3);
+  }
+});
 
 const BASE = process.env.BASE_URL;
 if (!BASE) {
@@ -505,7 +513,8 @@ test('NEW bulk status happy path with unchanged and notFound', async () => {
   const c = await createTicket({ status: 'done' });
   const res = await call('POST', '/tickets/bulk-status', { ids: [a.id, b.id, c.id, 99999999, a.id], status: 'done' });
   assert.equal(res.status, 200);
-  assert.deepEqual(sortedNum(res.body.updated), sortedNum([a.id, b.id]));
+  // TASK.md F3: each result array keeps the input order (ids: a, b, c, 99999999, a -> duplicate a counts once)
+  assert.deepEqual(res.body.updated, [a.id, b.id], 'updated must keep the input order');
   assert.deepEqual(res.body.unchanged, [c.id]);
   assert.deepEqual(res.body.notFound, [99999999]);
   assert.equal(new Set(res.body.updated).size, res.body.updated.length, 'updated must not contain duplicates');
@@ -535,7 +544,7 @@ test('NEW bulk status mixed original statuses', async () => {
 
   const res = await call('POST', '/tickets/bulk-status', { ids: [t1.id, t2.id, t3.id, t4.id], status: 'in_progress' });
   assert.equal(res.status, 200);
-  assert.deepEqual(sortedNum(res.body.updated), sortedNum([t1.id, t3.id, t4.id]));
+  assert.deepEqual(res.body.updated, [t1.id, t3.id, t4.id], 'updated must keep the input order');
   assert.deepEqual(res.body.unchanged, [t2.id]);
 
   // each changed ticket records the transition from its own previous status
@@ -557,7 +566,7 @@ test('NEW bulk status mixed original statuses', async () => {
   const back2 = await call('POST', '/tickets/bulk-status', { ids: [t3.id], status: 'done' });
   assert.equal(back1.status, 200);
   assert.equal(back2.status, 200);
-  assert.deepEqual(sortedNum(back1.body.updated), sortedNum([t1.id, t4.id]));
+  assert.deepEqual(back1.body.updated, [t1.id, t4.id], 'updated must keep the input order');
   assert.deepEqual(back2.body.updated, [t3.id]);
   assert.equal((await call('GET', `/tickets/${t1.id}`)).body.status, 'open');
   assert.equal((await call('GET', `/tickets/${t3.id}`)).body.status, 'done');
