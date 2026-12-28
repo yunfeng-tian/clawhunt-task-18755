@@ -13,6 +13,7 @@
 ├── README.md                    本文件（题包总览 + 复现命令）
 ├── VERIFICATION.md              真实运行记录（命令、退出码、原始输出、环境版本）
 ├── RECTIFICATION.md             第二 / 三轮审查整改清单（问题 → 修改 → 证据）
+├── REVIEW_CHECKLIST.md          工程师复核清单（供项目负责人实际复核 verifier；结论区待复核人填写）
 ├── sources.md                   来源与授权说明（原创声明、依赖许可证清单）
 ├── LICENSE                      MIT
 ├── workspace/                   ★ 初始 workspace（解题起点）

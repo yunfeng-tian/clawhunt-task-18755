@@ -4,7 +4,9 @@
 > `<repo>` = 干净 clone 的本地路径；verifier 不打印数据库临时路径，故记录中不含用户目录）。
 >
 > - 外部审查基线（封板指令给出）：`20843e3a2fdb8a6e6095c5e3e326e09b2daec2a3`
-> - 本轮被验证的提交（HEAD）：`d7acf2e325b080d5b39e539e737a0da6f0bf0e6e`
+> - 本轮被验证的提交：`d7acf2e325b080d5b39e539e737a0da6f0bf0e6e`
+> - 提交说明：`d7acf2e` 之后只有**文档 commit**（更新 `VERIFICATION.md`、`RECTIFICATION.md`，新增 `REVIEW_CHECKLIST.md`），
+>   未改动 `workspace/`、`reference-solution/`、`verifier/` 的任何可执行文件、补丁或 `manifest.json`；因此本文档记录的实际运行结果对最终 HEAD 同样成立。
 > - 干净 clone 来源：`git clone https://github.com/yunfeng-tian/clawhunt-task-18755.git`（克隆到一次性目录 `<repo>`，跑完即删）
 > - 环境：Windows 11 家庭中文版（NT 10.0.26300，x64）；**Node.js v24.24.0**；**npm 11.21.3**；git 2.53.0.windows.2
 > - 集成故障注入（`selftest.mjs --integration`）**只在可丢弃的干净 clone 中运行**，不会影响任何本地工作成果
