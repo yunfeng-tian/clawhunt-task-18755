@@ -142,7 +142,7 @@ index 43add2e..350f373 100644
    exports: [TicketsService],
  })
 diff --git a/workspace/backend/src/tickets/tickets.service.ts b/workspace/backend/src/tickets/tickets.service.ts
-index 0e2a4ca..1c70733 100644
+index 0e2a4ca..72b52de 100644
 --- a/workspace/backend/src/tickets/tickets.service.ts
 +++ b/workspace/backend/src/tickets/tickets.service.ts
 @@ -1,12 +1,23 @@
@@ -285,7 +285,7 @@ index 0e2a4ca..1c70733 100644
    }
  
    create(body: Record<string, unknown>): TicketDetailDto {
-@@ -145,40 +208,52 @@ export class TicketsService {
+@@ -145,40 +208,53 @@ export class TicketsService {
      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
        throw new BadRequestException('request body must be a JSON object');
      }
@@ -322,6 +322,8 @@ index 0e2a4ca..1c70733 100644
 +      if (!existing) {
 +        throw new NotFoundException(`ticket ${id} not found`);
 +      }
++      // Validate a provided actor up front, whether or not this call ends up changing the status.
++      const actor = this.validateActor(body['actor'], 'system');
 +
 +      const sets: string[] = [];
 +      const params: unknown[] = [];
@@ -356,7 +358,6 @@ index 0e2a4ca..1c70733 100644
 +      this.db.prepare(`UPDATE tickets SET ${sets.join(', ')} WHERE id = ?`).run(...(params as never[]), id);
 +
 +      if (nextStatus !== undefined && nextStatus !== existing.status) {
-+        const actor = this.validateActor(body['actor'], 'system');
 +        this.recordHistory(id, 'status_changed', existing.status, nextStatus, actor, now);
 +      }
        return this.findOne(id);
@@ -370,7 +371,7 @@ index 0e2a4ca..1c70733 100644
    }
  
    remove(id: number): void {
-@@ -188,6 +263,8 @@ export class TicketsService {
+@@ -188,6 +264,8 @@ export class TicketsService {
      }
    }
  
@@ -379,7 +380,7 @@ index 0e2a4ca..1c70733 100644
    listComments(ticketId: number): CommentDto[] {
      this.requireTicket(ticketId);
      const rows = this.db
-@@ -223,6 +300,198 @@ export class TicketsService {
+@@ -223,6 +301,196 @@ export class TicketsService {
      return toCommentDto(row);
    }
  
@@ -403,10 +404,8 @@ index 0e2a4ca..1c70733 100644
 +    }
 +    const name = this.validateTagName(body['name']);
 +    const rawColor = body['color'];
-+    const color =
-+      rawColor === undefined || rawColor === null || rawColor === ''
-+        ? DEFAULT_TAG_COLOR
-+        : this.validateTagColor(rawColor);
++    // Only an absent field takes the default; anything provided must be a valid #rrggbb string.
++    const color = rawColor === undefined ? DEFAULT_TAG_COLOR : this.validateTagColor(rawColor);
 +    const duplicate = this.db.prepare('SELECT id FROM tags WHERE name = ? COLLATE NOCASE').get(name) as
 +      | { id: number }
 +      | undefined;
@@ -578,7 +577,7 @@ index 0e2a4ca..1c70733 100644
    private requireTicket(id: number): void {
      const row = this.db.prepare('SELECT id FROM tickets WHERE id = ?').get(id) as { id: number } | undefined;
      if (!row) {
-@@ -271,4 +540,35 @@ export class TicketsService {
+@@ -271,4 +539,38 @@ export class TicketsService {
      if (typeof raw === 'string' && (ASSIGNEES as readonly string[]).includes(raw)) return raw;
      throw new BadRequestException(`assignee must be one of: ${ASSIGNEES.join(', ')} or null`);
    }
@@ -602,12 +601,15 @@ index 0e2a4ca..1c70733 100644
 +  }
 +
 +  private validateActor(raw: unknown, fallback: string): string {
-+    if (raw === undefined || raw === null) return fallback;
++    // Only an absent field takes the default; a provided actor must be a non-empty string of 1..60 chars.
++    if (raw === undefined) return fallback;
 +    if (typeof raw !== 'string') {
 +      throw new BadRequestException('actor must be a string');
 +    }
 +    const actor = raw.trim();
-+    if (actor === '') return fallback;
++    if (actor === '') {
++      throw new BadRequestException('actor must be a non-empty string');
++    }
 +    if (actor.length > 60) {
 +      throw new BadRequestException('actor must be at most 60 characters');
 +    }

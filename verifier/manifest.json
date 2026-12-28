@@ -1,0 +1,44 @@
+{
+  "policy_version": "verifier-manifest-v2",
+  "api": {
+    "reg": [
+      "REG health endpoint",
+      "REG list tickets default paging",
+      "REG filters and paging",
+      "REG invalid queries return 400",
+      "REG unknown ticket returns 404",
+      "REG ticket create / read / patch / delete",
+      "REG comments add and list"
+    ],
+    "new": [
+      "NEW tags CRUD",
+      "NEW tag validation rejects invalid name color and actor",
+      "NEW tags attach and detach on a ticket",
+      "NEW tag filter combined with q and status",
+      "NEW tag filter pagination and total",
+      "NEW list order and tags order",
+      "NEW history on status change via PATCH",
+      "NEW history on tag add and remove, newest first",
+      "NEW history idempotency",
+      "NEW bulk status happy path with unchanged and notFound",
+      "NEW bulk status mixed original statuses",
+      "NEW bulk status validation and atomicity",
+      "NEW bulk status with explicit actor is recorded",
+      "NEW tag ticketCount and tag delete detaches from tickets",
+      "NEW performance: filtered list p95 under 500 ms"
+    ]
+  },
+  "ui": {
+    "reg": [
+      "UI-REG list renders tickets and filters by status",
+      "UI-REG search input sends q and resets to page 1",
+      "UI-REG detail renders the ticket and its comments"
+    ],
+    "new": [
+      "UI-NEW list renders tag chips and filters by tag",
+      "UI-NEW list bulk status change and undo (mixed original statuses)",
+      "UI-NEW selection is cleared on page change and filter change",
+      "UI-NEW detail shows tags and history, adds and removes a tag"
+    ]
+  }
+}

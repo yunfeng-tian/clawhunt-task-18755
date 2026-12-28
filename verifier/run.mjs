@@ -3,26 +3,39 @@
  * Verifier orchestrator for the task "工单管理系统：标签体系 + 组合筛选 + 批量改状态与操作历史".
  *
  * Usage:
- *   node verifier/run.mjs --mode baseline [--target ../workspace]     # initial workspace: REG pass, NEW fail
- *   node verifier/run.mjs --mode solution [--target ../workspace]     # reference solution: everything passes
- *   node verifier/run.mjs --mode submission [--target <dir>]          # a solver's delivery: everything passes
+ *   node verifier/run.mjs --mode baseline   [--target ../workspace]   # initial workspace: REG pass, NEW fail
+ *   node verifier/run.mjs --mode solution   [--target ../workspace]   # reference solution: all tests pass
+ *   node verifier/run.mjs --mode submission [--target <workspace>]    # a solver's delivery: all tests pass
  *
  * Options:
- *   --skip-ui        only run the backend API suite
- *   --skip-api       only run the Angular UI suite
+ *   --skip-api       only run the Angular UI suite  (PARTIAL run — never counts as acceptance, exit code 3)
+ *   --skip-ui        only run the backend API suite (PARTIAL run — never counts as acceptance, exit code 3)
  *   --json <file>    also write the machine-readable result
+ *   --target <dir>   workspace directory (default: ../workspace relative to this script; relative paths are
+ *                    resolved against the current working directory)
  *
- * Prerequisites: <target>/backend and <target>/frontend have their dependencies installed
- * (npm ci in each directory). The script builds the backend, starts it on a free port with a
- * fresh SQLite file, runs the black-box API suite, then runs the Angular UI suite (the UI
- * spec is copied into <target>/frontend/src/app/__verifier__/ for the run and removed after).
+ * Exit codes:
+ *   0  full run, verdict OK
+ *   1  full run, verdict NOT MET
+ *   2  preconditions missing (node_modules etc.) or bad arguments
+ *   3  partial run (--skip-api / --skip-ui): NOT a complete acceptance run
+ *
+ * Fail-closed guarantees:
+ *   - backend build failure / backend not starting / backend dying during the suite => infrastructure
+ *     failure => verdict NOT MET (never a pass);
+ *   - test names, groups and counts must match verifier/manifest.json exactly (no missing, no duplicates,
+ *     no unexpected tests, no skipped/cancelled tests);
+ *   - baseline mode requires every REG test to pass and every NEW test to fail with an assertion-style
+ *     failure (infrastructure failures are rejected);
+ *   - partial runs are reported as PARTIAL and exit with code 3.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
+import { evaluate, parseTap, parseUiOutput, stripAnsi } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -33,13 +46,19 @@ const opt = (name, def) => {
 const flag = (name) => args.includes('--' + name);
 
 const mode = opt('mode', 'solution');
+if (!['baseline', 'solution', 'submission'].includes(mode)) {
+  console.error(`unknown --mode "${mode}" (expected baseline | solution | submission)`);
+  process.exit(2);
+}
 const target = resolve(process.cwd(), opt('target', join(here, '..', 'workspace')));
 const jsonOut = opt('json', null);
-const skipUi = flag('skip-ui');
 const skipApi = flag('skip-api');
+const skipUi = flag('skip-ui');
 
 const backendDir = join(target, 'backend');
 const frontendDir = join(target, 'frontend');
+
+const manifest = JSON.parse(readFileSync(join(here, 'manifest.json'), 'utf8'));
 
 function run(cmd, cmdArgs, opts = {}) {
   const res = spawnSync(cmd, cmdArgs, {
@@ -49,11 +68,6 @@ function run(cmd, cmdArgs, opts = {}) {
     ...opts,
   });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '', error: res.error };
-}
-
-function stripAnsi(s) {
-  // eslint-disable-next-line no-control-regex
-  return String(s).replace(/\u001b\[[0-9;]*m/g, '');
 }
 
 function freePort() {
@@ -82,39 +96,25 @@ async function waitForHealth(url, timeoutMs = 60000) {
   return false;
 }
 
-const results = []; // { name, ok, group: 'api'|'ui' }
-
-function addResult(name, ok, group) {
-  results.push({ name, ok, group });
-}
-
-function classify(name) {
-  if (name.startsWith('REG ') || name.startsWith('UI-REG')) return 'reg';
-  if (name.startsWith('NEW ') || name.startsWith('UI-NEW')) return 'new';
-  return 'other';
-}
-
 // ---------------------------------------------------------------- backend API suite
-async function runApiSuite() {
+async function runApiSuite(infra) {
   console.log('== build backend');
   const build = run('npm', ['run', 'build'], { cwd: backendDir });
   if (build.status !== 0) {
     console.error(stripAnsi(build.stdout).slice(-2000));
     console.error(stripAnsi(build.stderr).slice(-2000));
-    addResult('BUILD backend', false, 'api');
-    return;
+    infra.push(`backend build failed (exit code ${build.status})`);
+    return null;
   }
-
   const mainJs = join(backendDir, 'dist', 'main.js');
   if (!existsSync(mainJs)) {
-    console.error('backend build did not produce dist/main.js');
-    addResult('BUILD backend', false, 'api');
-    return;
+    infra.push('backend build did not produce dist/main.js');
+    return null;
   }
 
   const port = await freePort();
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ticket-verifier-')), 'verifier.sqlite');
-  console.log(`== start backend on 127.0.0.1:${port} (db: ${dbPath})`);
+  console.log(`== start backend on 127.0.0.1:${port} (fresh sqlite db)`);
   const server = spawn(process.execPath, [mainJs], {
     cwd: backendDir,
     env: { ...process.env, PORT: String(port), DB_PATH: dbPath },
@@ -126,8 +126,8 @@ async function runApiSuite() {
   try {
     const healthy = await waitForHealth(`http://127.0.0.1:${port}/api/health`);
     if (!healthy) {
-      addResult('START backend', false, 'api');
-      return;
+      infra.push('backend did not become healthy on /api/health within 60s');
+      return null;
     }
     console.log('== run API suite (node:test, black-box HTTP)');
     const t = run(process.execPath, ['--test', '--test-reporter=tap', join(here, 'api.test.mjs')], {
@@ -135,26 +135,36 @@ async function runApiSuite() {
       cwd: here,
       shell: false,
     });
-    const txt = stripAnsi(t.stdout) + '\n' + stripAnsi(t.stderr);
-    let matched = 0;
-    for (const line of txt.split(/\r?\n/)) {
-      const m = /^(ok|not ok) (\d+) - (.+?)\s*$/.exec(line);
-      if (m) {
-        matched += 1;
-        addResult(m[3], m[1] === 'ok', 'api');
-      }
+    if (server.exitCode !== null) {
+      infra.push(`backend process exited during the API suite (code ${server.exitCode})`);
     }
-    if (matched === 0) {
-      console.error(txt.slice(-3000));
-      addResult('API suite produced no results', false, 'api');
+    try {
+      const stillUp = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (!stillUp.ok) infra.push(`backend /api/health returned ${stillUp.status} after the API suite`);
+    } catch {
+      infra.push('backend is not reachable after the API suite');
     }
+    const raw = stripAnsi(t.stdout) + '\n' + stripAnsi(t.stderr);
+    const parsed = parseTap(raw);
+    if (parsed.results.length === 0) {
+      console.error(raw.slice(-3000));
+      infra.push(`API suite produced no TAP results (exit code ${t.status})`);
+      return null;
+    }
+    // surface diagnostic lines printed by the tests (e.g. the measured p95 latency)
+    parsed.diagnostics = raw
+      .split(/\r?\n/)
+      .filter((l) => l.includes('[PERF]'))
+      .map((l) => l.replace(/^#\s*/, '').trim());
+    for (const line of parsed.diagnostics) console.log('  ' + line);
+    return parsed;
   } finally {
     server.kill();
   }
 }
 
 // ---------------------------------------------------------------- Angular UI suite
-function runUiSuite() {
+function runUiSuite(infra) {
   const specSrc = join(here, 'ui', 'verifier.spec.ts');
   const destDir = join(frontendDir, 'src', 'app', '__verifier__');
   const destFile = join(destDir, 'verifier.spec.ts');
@@ -166,22 +176,26 @@ function runUiSuite() {
       cwd: frontendDir,
       env: { ...process.env, CI: '1' },
     });
-    const txt = stripAnsi(r.stdout) + '\n' + stripAnsi(r.stderr);
-    for (const line of txt.split(/\r?\n/)) {
-      const m = /\[VERIFIER\] (PASS|FAIL) (.+?)(?: :: .*)?$/.exec(line.trim());
-      if (m) addResult(m[2].trim(), m[1] === 'PASS', 'ui');
+    const raw = stripAnsi(r.stdout) + '\n' + stripAnsi(r.stderr);
+    const parsed = parseUiOutput(raw);
+    if (parsed.results.length === 0) {
+      console.error(raw.slice(-4000));
+      infra.push(`UI suite produced no [VERIFIER] results (exit code ${r.status})`);
+      return null;
     }
-    if (r.status !== 0 && !txt.includes('[VERIFIER]')) {
-      console.error(txt.slice(-4000));
-      addResult('UI suite did not run (see output above)', false, 'ui');
-    }
+    return parsed;
   } finally {
     rmSync(destDir, { recursive: true, force: true });
   }
 }
 
 // ---------------------------------------------------------------- main
-console.log(`verifier: mode=${mode} target=${target}`);
+const skippedParts = [];
+if (skipApi) skippedParts.push('api');
+if (skipUi) skippedParts.push('ui');
+
+console.log(`verifier: mode=${mode} target=${target}${skippedParts.length ? ` (PARTIAL: skip ${skippedParts.join('+')})` : ''}`);
+
 if (!existsSync(join(backendDir, 'node_modules'))) {
   console.error(`missing ${join(backendDir, 'node_modules')} — run "npm ci" in ${backendDir} first`);
   process.exit(2);
@@ -191,38 +205,49 @@ if (!existsSync(join(frontendDir, 'node_modules'))) {
   process.exit(2);
 }
 
-if (!skipApi) await runApiSuite();
-if (!skipUi) runUiSuite();
+const infra = [];
+let api = null;
+let ui = null;
+if (!skipApi) api = await runApiSuite(infra);
+if (!skipUi) ui = runUiSuite(infra);
+
+const allResults = [...(api?.results ?? []), ...(ui?.results ?? [])];
 
 console.log('\n== results');
-for (const r of results) {
-  console.log(`  [${r.ok ? 'PASS' : 'FAIL'}] (${classify(r.name)}) ${r.name}`);
+for (const r of allResults) {
+  const group = r.name.startsWith('REG ') || r.name.startsWith('UI-REG') ? 'reg' : 'new';
+  console.log(`  [${r.ok ? 'PASS' : 'FAIL'}] (${group}) ${r.name}${r.failureKind && !r.ok ? `  <${r.failureKind}>` : ''}`);
 }
 
-const reg = results.filter((r) => classify(r.name) === 'reg');
-const nw = results.filter((r) => classify(r.name) === 'new');
-const regFail = reg.filter((r) => !r.ok);
-const newPass = nw.filter((r) => r.ok);
-const newFail = nw.filter((r) => !r.ok);
+const ev = evaluate({ mode, api, ui, manifest, infra, skippedParts });
 
-let verdict = false;
-let verdictText = '';
-if (mode === 'baseline') {
-  verdict = reg.length > 0 && nw.length > 0 && regFail.length === 0 && newPass.length === 0;
-  verdictText = `baseline expectation: REG all pass (${reg.length - regFail.length}/${reg.length}), NEW all fail (${newFail.length}/${nw.length})`;
+console.log(
+  `\nREG: ${ev.counts.regPass}/${ev.counts.regTotal} pass | NEW: ${ev.counts.newPass}/${ev.counts.newTotal} pass | total ${ev.counts.total}`,
+);
+if (ev.reasons.length > 0) {
+  console.log('\nreasons:');
+  for (const reason of ev.reasons) console.log('  - ' + reason);
+}
+
+if (ev.partial) {
+  console.log(`\nVERDICT: PARTIAL — skipped suite(s) [${skippedParts.join(', ')}]; this is NOT a complete acceptance run.`);
+} else if (ev.verdict) {
+  console.log(`\nVERDICT: OK — ${mode} expectation met (${ev.counts.total} tests)`);
 } else {
-  verdict = reg.length > 0 && nw.length > 0 && regFail.length === 0 && newFail.length === 0;
-  verdictText = `solution/submission expectation: all tests pass (${results.filter((r) => r.ok).length}/${results.length})`;
+  console.log(`\nVERDICT: NOT MET — ${mode} expectation failed`);
 }
-
-console.log(`\nREG: ${reg.length - regFail.length}/${reg.length} pass | NEW: ${newPass.length}/${nw.length} pass`);
-console.log(`${verdict ? 'VERDICT: OK' : 'VERDICT: NOT MET'} — ${verdictText}`);
 
 if (jsonOut) {
   writeFileSync(
     jsonOut,
-    JSON.stringify({ mode, target, verdict, verdictText, results }, null, 2),
+    JSON.stringify(
+      { mode, target, verdict: ev.verdict, partial: ev.partial, reasons: ev.reasons, counts: ev.counts, diagnostics: api?.diagnostics ?? [], results: allResults },
+      null,
+      2,
+    ),
     'utf8',
   );
 }
-process.exit(verdict ? 0 : 1);
+
+if (ev.partial) process.exit(3);
+process.exit(ev.verdict ? 0 : 1);

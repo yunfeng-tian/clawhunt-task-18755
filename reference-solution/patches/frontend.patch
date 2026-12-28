@@ -254,7 +254,7 @@ index 9d3bdf5..5d9a5b7 100644
      const author = this.author().trim();
      const body = this.body().trim();
 diff --git a/workspace/frontend/src/app/ticket-list/ticket-list.ts b/workspace/frontend/src/app/ticket-list/ticket-list.ts
-index 123a5e6..6e1c8e9 100644
+index 123a5e6..cb11a53 100644
 --- a/workspace/frontend/src/app/ticket-list/ticket-list.ts
 +++ b/workspace/frontend/src/app/ticket-list/ticket-list.ts
 @@ -1,7 +1,7 @@
@@ -408,7 +408,7 @@ index 123a5e6..6e1c8e9 100644
        .subscribe({
          next: (res) => {
            this.tickets.set(res.items);
-@@ -96,6 +177,13 @@ export class TicketListComponent {
+@@ -96,21 +177,38 @@ export class TicketListComponent {
        });
    }
  
@@ -422,23 +422,44 @@ index 123a5e6..6e1c8e9 100644
    onSearchInput(value: string): void {
      this.q.set(value);
      this.page.set(1);
-@@ -108,6 +196,12 @@ export class TicketListComponent {
++    this.clearSelection();
      this.load();
    }
  
-+  onTagClick(name: string): void {
-+    this.selectedTag.update((current) => (current === name ? '' : name));
-+    this.page.set(1);
+   onStatusChange(value: string): void {
+     this.status.set(value);
+     this.page.set(1);
++    this.clearSelection();
 +    this.load();
 +  }
 +
++  onTagClick(name: string): void {
++    this.selectedTag.update((current) => (current === name ? '' : name));
++    this.page.set(1);
++    this.clearSelection();
+     this.load();
+   }
+ 
    prevPage(): void {
      if (this.page() > 1) {
        this.page.update((p) => p - 1);
-@@ -121,4 +215,82 @@ export class TicketListComponent {
++      this.clearSelection();
        this.load();
      }
    }
+@@ -118,7 +216,91 @@ export class TicketListComponent {
+   nextPage(): void {
+     if (this.page() < this.totalPages()) {
+       this.page.update((p) => p + 1);
++      this.clearSelection();
+       this.load();
+     }
+   }
++
++  /** Current-page selection model: a page change or any filter change starts with nothing selected. */
++  private clearSelection(): void {
++    this.selectedIds.set(new Set<number>());
++  }
 +
 +  isSelected(id: number): boolean {
 +    return this.selectedIds().has(id);

@@ -57,7 +57,7 @@
 ## 4. 运行环境（验证时使用）
 
 - 操作系统：Windows 11（x64）
-- Node.js：v24.14.1
+- Node.js：v24.14.1（`workspace/backend/package.json` 与 `workspace/frontend/package.json` 的 `engines` 声明为 `^22.12.0 || >=24.0.0`：`better-sqlite3@13.2.0` 要求 Node >=22，Angular CLI 21 要求 `^20.19 || ^22.12 || >=24`）
 - npm：11.11.0
 - 数据库：SQLite（better-sqlite3 13.2.0 内置版本），单文件，无需外部数据库服务
 - 浏览器 / DOM：Angular 单元测试使用 jsdom（无真实浏览器）

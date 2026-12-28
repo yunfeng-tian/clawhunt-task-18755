@@ -47,7 +47,7 @@
 | 方法 | 路径 | 请求 | 成功响应 | 错误 |
 |---|---|---|---|---|
 | GET | `/api/tags` | — | 200 `[{ id, name, color, ticketCount }]`，按 `name` 升序（大小写不敏感） | — |
-| POST | `/api/tags` | `{ name, color? }` | 201 `{ id, name, color }` | `name` trim 后为空或 >30 字 → 400；`name` 重复（大小写不敏感）→ **409**；`color` 非 `#rrggbb` → 400（缺省 `#64748b`，返回小写） |
+| POST | `/api/tags` | `{ name, color? }` | 201 `{ id, name, color }` | `name` trim 后为空或 >30 字 → 400；`name` 重复（大小写不敏感）→ **409**；`color` 仅在**字段不存在**时取缺省 `#64748b`，若提供则必须是匹配 `^#[0-9a-fA-F]{6}$` 的字符串（`''`、`null`、数字等一律 400），成功时返回小写 |
 | DELETE | `/api/tags/:id` | — | 204（同时解除所有工单上的该标签，工单保留） | 不存在 → 404 |
 | POST | `/api/tickets/:id/tags` | `{ tagId, actor? }` | 200 `{ tags: [{id,name,color}] }`（该工单当前标签，按 name 升序） | 工单/标签不存在 → 404；`tagId` 非正整数 → 400；**已挂 → 幂等 200**（不重复、不新增历史） |
 | DELETE | `/api/tickets/:id/tags/:tagId?actor=` | — | 200 `{ tags: [...] }` | 工单不存在 → 404；未挂该标签（或标签不存在）→ 幂等 200，不变更 |
@@ -76,8 +76,8 @@
 - 校验（全部 400，**且不得产生任何变更**——请求是原子的）：
   - `ids` 缺失 / 不是数组 / 为空数组 / 含非正整数（或非整数、非数字）→ 400；
   - `status` 不是 `open|in_progress|done` → 400；
-  - `actor` 存在但不是字符串（或 trim 后 >60 字）→ 400。
-- `ids` 中重复的 id 只计一次；各结果数组保持输入顺序：
+  - `actor` 仅在**字段不存在**时取缺省值；若提供则必须是字符串且 trim 后长度为 1–60，否则 400（`''`、`null`、数字、超长都算非法）。
+- `ids` 中重复的 id 只计一次；各结果数组**顺序不限**（按输入顺序排列亦可），但不得重复、不得遗漏：
   - `updated`：存在的、且状态确实发生变化的 id；
   - `unchanged`：存在但状态本来就等于目标状态的 id；
   - `notFound`：不存在的 id。
@@ -99,7 +99,8 @@
   | 重复挂同一标签 / 解除未挂接的标签 | 不写 | | | |
 - 历史只追加：删除标签、删除工单（工单被删时随级联删除即可）之外的历史记录不能被改写。
 - `GET /api/tickets/:id` 的详情响应必须包含 `history` 数组（与 `/history` 相同顺序）。
-- `PATCH /api/tickets/:id` 现在还应接受可选字段 `actor`（字符串，用于历史记录；缺省 `"system"`）。
+- `PATCH /api/tickets/:id` 现在还应接受可选字段 `actor`（字符串，用于历史记录；字段不存在时缺省 `"system"`）。若提供了 `actor` 则必须是合法字符串（trim 后 1–60 字），否则 400——即使本次请求并没有改变状态。
+- 其余带 `actor` 的入口（`POST /api/tickets/:id/tags` 的 body、`DELETE /api/tickets/:id/tags/:tagId?actor=` 的查询参数、`POST /api/tickets/bulk-status` 的 body）适用同一规则：**字段不存在** → 用该处缺省值；**提供** → 必须 trim 后 1–60 字，否则 400。
 
 ### F5 前端（Angular）
 
@@ -115,7 +116,8 @@
      - `bulk-result` 的文字包含 `已更新 <updated 数量> 条`；
      - 清空选择；
      - 重新加载列表。
-3. **撤销上一次批量操作**：按钮 `data-testid="bulk-undo"`（没有可撤销内容时 `disabled`）。点击后把上一次 `updated` 的工单**改回改前的状态**（再次调用 `POST /api/tickets/bulk-status`），`bulk-result` 的文字包含 `已撤销`，并刷新列表。
+   - **当前页选择模式**：已选项只对当前页有效——翻页（上一页 / 下一页）或任一筛选变化（搜索框、状态筛选、标签切换）时，**清空已选项**（已选数量归 0、`bulk-apply` 变回 `disabled`）。
+3. **撤销上一次批量操作**：按钮 `data-testid="bulk-undo"`（没有可撤销内容时 `disabled`）。点击后把上一次 `updated` 的工单**改回改前的状态**（再次调用 `POST /api/tickets/bulk-status`），`bulk-result` 的文字包含 `已撤销`，并刷新列表。若上一次 `updated` 的工单原本处于**不同状态**，撤销时必须分别改回各自的原状态（可以分多次 `bulk-status` 调用）。
 4. 既有能力保持：搜索、状态筛选、分页、进入详情。
 
 详情页 `/tickets/:id`：
@@ -143,6 +145,8 @@
 5. **来源与授权**：全部代码与数据原创，仅使用公开 npm 依赖（许可证见 `NOTICE`/`sources.md`）；无真实数据、个人隐私或凭证；授权覆盖 AI 模型训练与评测并允许改写加工。
 
 ## 5. 运行方式
+
+> 运行环境：Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 v24.14.1 / npm 11.11.0 / Windows 11 x64）。
 
 ```bash
 # 后端（目录 workspace/backend）

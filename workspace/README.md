@@ -5,6 +5,11 @@
 - `backend/`：NestJS 12 + better-sqlite3（SQLite）后端，全局路由前缀 `/api`；
 - `frontend/`：Angular 21（standalone + signals + HttpClient）前端，两个页面：`/tickets` 列表、`/tickets/:id` 详情。
 
+## 环境
+
+- Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 Node v24.14.1 / npm 11.11.0）；
+- 无外部服务：SQLite 本地文件（`better-sqlite3`），不需要数据库服务或网络。
+
 ## 运行
 
 ```bash

@@ -8,6 +8,7 @@
  *
  * Names: "UI-REG ..." must pass on the initial workspace as well;
  *        "UI-NEW ..." describes the new features and fails on the initial workspace.
+ * The exact list of test names is in verifier/manifest.json.
  */
 import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
@@ -46,8 +47,8 @@ function ticket(id: number, title: string, status: string, tags: unknown[] = [])
   };
 }
 
-function listResponse(items: unknown[], total = items.length) {
-  return { items, total, page: 1, pageSize: 10 };
+function listResponse(items: unknown[], total = items.length, page = 1) {
+  return { items, total, page, pageSize: 10 };
 }
 
 function setupList() {
@@ -77,18 +78,42 @@ function setupDetail(ticketId: string) {
   return { fixture, http, root: () => fixture.nativeElement as HTMLElement };
 }
 
+/** Flush the initial requests of the list page: GET /api/tickets (+ optional GET /api/tags). */
+function flushListInitial(http: HttpTestingController, listBody: any, tagsBody: any = []) {
+  const reqs = http.match((r) => r.url === '/api/tickets' || r.url === '/api/tags');
+  expect(reqs.length).toBeGreaterThan(0);
+  for (const req of reqs) {
+    if (req.request.url === '/api/tags') req.flush(tagsBody);
+    else req.flush(listBody);
+  }
+}
+
+function buttonByText(root: HTMLElement, text: string): HTMLButtonElement {
+  const all = Array.from(root.querySelectorAll('button')) as HTMLButtonElement[];
+  const found = all.find((b) => (b.textContent ?? '').trim().includes(text));
+  expect(found, `button containing "${text}"`).toBeTruthy();
+  return found as HTMLButtonElement;
+}
+
+/**
+ * The bulk-status request body must carry the given ids (order-insensitive) and status.
+ * Extra optional fields (e.g. an actor the UI chooses to send) are allowed.
+ */
+function expectBulkBody(req: { request: { body: any } }, ids: number[], status: string) {
+  const body = req.request.body;
+  expect(body).toBeTruthy();
+  expect(Array.isArray(body.ids)).toBe(true);
+  expect([...body.ids].sort((a: number, b: number) => a - b)).toEqual([...ids].sort((a: number, b: number) => a - b));
+  expect(body.status).toBe(status);
+  if (body.actor !== undefined) expect(typeof body.actor).toBe('string');
+}
+
 describe('verifier: existing behaviour (UI-REG)', () => {
   it('UI-REG list renders tickets and filters by status via the DOM', async () => {
     await verify('UI-REG list renders tickets and filters by status', async () => {
       const { fixture, http, root } = setupList();
       await fixture.whenStable();
-
-      const initial = http.match((r) => r.url === '/api/tickets' || r.url === '/api/tags');
-      expect(initial.length).toBeGreaterThan(0);
-      for (const req of initial) {
-        if (req.request.url === '/api/tags') req.flush([]);
-        else req.flush(listResponse([ticket(1, '登录超时 #1', 'open')]));
-      }
+      flushListInitial(http, listResponse([ticket(1, '登录超时 #1', 'open')]));
       await fixture.whenStable();
       fixture.detectChanges();
 
@@ -111,12 +136,7 @@ describe('verifier: existing behaviour (UI-REG)', () => {
     await verify('UI-REG search input sends q and resets to page 1', async () => {
       const { fixture, http, root } = setupList();
       await fixture.whenStable();
-
-      const initial = http.match((r) => r.url === '/api/tickets' || r.url === '/api/tags');
-      for (const req of initial) {
-        if (req.request.url === '/api/tags') req.flush([]);
-        else req.flush(listResponse([ticket(1, 'A', 'open')]));
-      }
+      flushListInitial(http, listResponse([ticket(1, 'A', 'open')]));
       await fixture.whenStable();
       fixture.detectChanges();
 
@@ -161,23 +181,14 @@ describe('verifier: existing behaviour (UI-REG)', () => {
 });
 
 describe('verifier: new features (UI-NEW)', () => {
-  it('UI-NEW list renders tag chips and filters by tag (toggle on/off, resets page)', async () => {
+  it('UI-NEW list renders tag chips and filters by tag', async () => {
     await verify('UI-NEW list renders tag chips and filters by tag', async () => {
       const { fixture, http, root } = setupList();
       await fixture.whenStable();
-
-      const initial = http.match((r) => r.url === '/api/tickets' || r.url === '/api/tags');
-      expect(initial.length).toBeGreaterThan(0);
-      for (const req of initial) {
-        if (req.request.url === '/api/tags') {
-          req.flush([
-            { id: 1, name: 'bug', color: '#ff0000', ticketCount: 1 },
-            { id: 2, name: 'ui', color: '#0000ff', ticketCount: 0 },
-          ]);
-        } else {
-          req.flush(listResponse([ticket(1, '登录超时 #1', 'open')]));
-        }
-      }
+      flushListInitial(http, listResponse([ticket(1, '登录超时 #1', 'open')]), [
+        { id: 1, name: 'bug', color: '#ff0000', ticketCount: 1 },
+        { id: 2, name: 'ui', color: '#0000ff', ticketCount: 0 },
+      ]);
       await fixture.whenStable();
       fixture.detectChanges();
 
@@ -202,16 +213,15 @@ describe('verifier: new features (UI-NEW)', () => {
     });
   });
 
-  it('UI-NEW bulk status change + undo', async () => {
-    await verify('UI-NEW list bulk status change and undo', async () => {
+  it('UI-NEW list bulk status change and undo (mixed original statuses)', async () => {
+    await verify('UI-NEW list bulk status change and undo (mixed original statuses)', async () => {
       const { fixture, http, root } = setupList();
       await fixture.whenStable();
-
-      const initial = http.match((r) => r.url === '/api/tickets' || r.url === '/api/tags');
-      for (const req of initial) {
-        if (req.request.url === '/api/tags') req.flush([]);
-        else req.flush(listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'open')]));
-      }
+      flushListInitial(
+        http,
+        listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'in_progress')]),
+        [],
+      );
       await fixture.whenStable();
       fixture.detectChanges();
 
@@ -239,7 +249,7 @@ describe('verifier: new features (UI-NEW)', () => {
       await fixture.whenStable();
 
       const bulk = http.expectOne((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
-      expect(bulk.request.body).toEqual({ ids: [1, 2], status: 'done' });
+      expectBulkBody(bulk, [1, 2], 'done');
       bulk.flush({ updated: [1, 2], unchanged: [], notFound: [] });
       await fixture.whenStable();
 
@@ -250,19 +260,40 @@ describe('verifier: new features (UI-NEW)', () => {
 
       expect((root().querySelector('[data-testid="bulk-result"]') as HTMLElement).textContent).toContain('已更新 2');
 
+      // ---- undo: the two tickets had DIFFERENT original statuses -> undo must restore each one
       const undoBtn = root().querySelector('[data-testid="bulk-undo"]') as HTMLButtonElement;
       expect(undoBtn).toBeTruthy();
       expect(undoBtn.disabled).toBe(false);
       undoBtn.click();
       await fixture.whenStable();
 
-      const undoReq = http.expectOne((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
-      expect(undoReq.request.body).toEqual({ ids: [1, 2], status: 'open' });
-      undoReq.flush({ updated: [1, 2], unchanged: [], notFound: [] });
+      const undoReqs = http.match((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
+      expect(undoReqs.length).toBe(2);
+
+      const expectOneOf = (ids: number[], status: string) =>
+        undoReqs.find((r) => {
+          const b = r.request.body;
+          return (
+            b &&
+            b.status === status &&
+            Array.isArray(b.ids) &&
+            b.ids.length === ids.length &&
+            ids.every((id) => b.ids.includes(id))
+          );
+        });
+
+      const reqOpen = expectOneOf([1], 'open');
+      const reqInProgress = expectOneOf([2], 'in_progress');
+      expect(reqOpen, 'undo request for ticket 1 -> open').toBeTruthy();
+      expect(reqInProgress, 'undo request for ticket 2 -> in_progress').toBeTruthy();
+
+      reqOpen!.flush({ updated: [1], unchanged: [], notFound: [] });
+      await fixture.whenStable();
+      reqInProgress!.flush({ updated: [2], unchanged: [], notFound: [] });
       await fixture.whenStable();
 
       const reload2 = http.expectOne((r) => r.url === '/api/tickets' && r.method === 'GET');
-      reload2.flush(listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'open')]));
+      reload2.flush(listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'in_progress')]));
       await fixture.whenStable();
       fixture.detectChanges();
 
@@ -270,7 +301,88 @@ describe('verifier: new features (UI-NEW)', () => {
     });
   });
 
-  it('UI-NEW detail shows tags + history and can add / remove a tag', async () => {
+  it('UI-NEW selection is cleared on page change and filter change', async () => {
+    await verify('UI-NEW selection is cleared on page change and filter change', async () => {
+      const { fixture, http, root } = setupList();
+      await fixture.whenStable();
+      flushListInitial(
+        http,
+        listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'open')], 13, 1),
+        [{ id: 1, name: 'bug', color: '#ff0000', ticketCount: 1 }],
+      );
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const selectedText = () => (root().textContent ?? '').replace(/\s+/g, ' ');
+      const applyBtn = () => root().querySelector('[data-testid="bulk-apply"]') as HTMLButtonElement;
+
+      // select row 1 -> selection is non-empty and apply is enabled
+      const cb1 = root().querySelector('[data-testid="ticket-select-1"]') as HTMLInputElement;
+      expect(cb1).toBeTruthy();
+      cb1.checked = true;
+      cb1.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 1 条');
+      expect(applyBtn().disabled).toBe(false);
+
+      // ---- page change clears the selection
+      buttonByText(root(), '下一页').click();
+      await fixture.whenStable();
+      const page2 = http.expectOne((r) => r.url === '/api/tickets' && r.params.get('page') === '2');
+      page2.flush(listResponse([ticket(11, 'K', 'open'), ticket(12, 'L', 'open')], 13, 2));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 0 条');
+      expect(applyBtn().disabled).toBe(true);
+
+      // ---- filter change (status) clears the selection
+      const cb11 = root().querySelector('[data-testid="ticket-select-11"]') as HTMLInputElement;
+      expect(cb11).toBeTruthy();
+      cb11.checked = true;
+      cb11.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 1 条');
+
+      const statusSelect = root().querySelector('select[aria-label="按状态筛选"]') as HTMLSelectElement;
+      statusSelect.value = 'open';
+      statusSelect.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      const filtered = http.expectOne(
+        (r) => r.url === '/api/tickets' && r.params.get('status') === 'open' && r.params.get('page') === '1',
+      );
+      filtered.flush(listResponse([ticket(1, 'A', 'open'), ticket(2, 'B', 'open')], 2, 1));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 0 条');
+      expect(applyBtn().disabled).toBe(true);
+
+      // ---- filter change (tag) clears the selection
+      const cb1b = root().querySelector('[data-testid="ticket-select-1"]') as HTMLInputElement;
+      expect(cb1b).toBeTruthy();
+      cb1b.checked = true;
+      cb1b.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 1 条');
+
+      const chip = root().querySelector('[data-testid="tag-chip-bug"]') as HTMLButtonElement;
+      expect(chip).toBeTruthy();
+      chip.click();
+      await fixture.whenStable();
+      const tagReq = http.expectOne(
+        (r) => r.url === '/api/tickets' && r.params.get('tag') === 'bug' && r.params.get('page') === '1',
+      );
+      tagReq.flush(listResponse([ticket(1, 'A', 'open')], 1, 1));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(selectedText()).toContain('已选 0 条');
+      expect(applyBtn().disabled).toBe(true);
+    });
+  });
+
+  it('UI-NEW detail shows tags and history, adds and removes a tag', async () => {
     await verify('UI-NEW detail shows tags and history, adds and removes a tag', async () => {
       const { fixture, http, root } = setupDetail('1');
       await fixture.whenStable();
@@ -279,8 +391,24 @@ describe('verifier: new features (UI-NEW)', () => {
         ...ticket(1, '登录超时 #1', 'open', [{ id: 5, name: 'bug', color: '#ff0000' }]),
         comments: [],
         history: [
-          { id: 2, ticketId: 1, action: 'status_changed', fromValue: 'open', toValue: 'in_progress', actor: 'alice', createdAt: '2026-01-02T00:00:00.000Z' },
-          { id: 1, ticketId: 1, action: 'tag_added', fromValue: null, toValue: 'bug', actor: 'bob', createdAt: '2026-01-01T00:00:00.000Z' },
+          {
+            id: 2,
+            ticketId: 1,
+            action: 'status_changed',
+            fromValue: 'open',
+            toValue: 'in_progress',
+            actor: 'alice',
+            createdAt: '2026-01-02T00:00:00.000Z',
+          },
+          {
+            id: 1,
+            ticketId: 1,
+            action: 'tag_added',
+            fromValue: null,
+            toValue: 'bug',
+            actor: 'bob',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
         ],
       };
       const allTags = [
@@ -327,7 +455,7 @@ describe('verifier: new features (UI-NEW)', () => {
       await fixture.whenStable();
 
       const add = http.expectOne((r) => r.method === 'POST' && r.url === '/api/tickets/1/tags');
-      expect(add.request.body).toEqual({ tagId: 6 });
+      expect(add.request.body.tagId).toBe(6);
       add.flush({ tags: [{ id: 6, name: 'ui', color: '#0000ff' }] });
       await fixture.whenStable();
       const reloadAfterAdd = http.expectOne((r) => r.method === 'GET' && r.url === '/api/tickets/1');
