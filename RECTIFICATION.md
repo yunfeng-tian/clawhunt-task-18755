@@ -1,10 +1,72 @@
-# 审查整改清单（RECTIFICATION）— 第二轮 + 第三轮最终收口
+# 审查整改清单（RECTIFICATION）— 第二轮 / 第三轮 / 最终封板
 
-- 第三轮审查基线：`b68a882375bb045e7e9e6073fe644dccf7df90dc`（第二轮整改后的 HEAD）
-- 第三轮被验证提交：`49cdcbc08d44d77e15cff5dc719cbabc5d887fa9`（+ 本文件 / `VERIFICATION.md` 所在的文档 commit）
+- 封板审查基线：`20843e3a2fdb8a6e6095c5e3e326e09b2daec2a3`（第三轮收口后的 HEAD）
+- 封板被验证提交：`d7acf2e325b080d5b39e539e737a0da6f0bf0e6e`（+ 本文件 / `VERIFICATION.md` 所在的文档 commit）
+- 第三轮审查基线：`b68a882375bb045e7e9e6073fe644dccf7df90dc`（第二轮整改后的 HEAD）；被验证提交 `49cdcbc`
 - 首次交付基线：`d76d6af803064c68f6a15cfaaf5d0ae51c392021`
-- 范围：仅解决剩余验收风险；**未增加业务功能、未重构架构、未引入外部服务、未 force push、未删除首次交付记录、未重新提交 ClawHunt 平台订单**
-- `workspace/` 始终保持初始解题状态（第三轮未改动 `workspace/` 任何文件；参考解只存在于 `reference-solution/patches/`）
+- 范围：仅解决剩余验收风险与封板检查；**未增加功能、未重构架构、未引入外部服务、未 force push、未删除首次交付记录、未自动写入平台订单**
+- `workspace/` 始终保持初始解题状态（第三轮、封板轮均未改动 `workspace/` 任何文件；参考解只存在于 `reference-solution/patches/`）
+
+---
+
+# 最终封板（审查基线 20843e3）
+
+## 封板 1. 保留 verifier 自身测试清单的精确校验；允许解题者新增合法单元测试
+
+| 项 | 处理 | 位置 |
+|---|---|---|
+| API / UI 套件清单 | **保持精确校验**：`manifest.json` 中 22 条 API + 7 条 UI 的用例名称、分组、数量逐条比对，缺一条 / 多一条 / 重复 / 改名 / 被 skip 一律 NOT MET（未改动） | `verifier/lib.mjs` `checkSuite()` |
+| 随附单元测试 | `manifest.unit.tests` 的 4 项（后端 3 条 + `UNIT-FRONTEND existing unit tests`）必须**存在（各恰好 1 次）且通过、未被跳过**；缺失 → `unit: missing required test`；前端还要求随附的 `src/app/app.spec.ts` 仍在且 ≥2 条通过（新增 `manifest.unit.frontendSpec`） | `verifier/lib.mjs` `evaluate()`；`verifier/run.mjs` `runUnitSuite()`；`verifier/manifest.json` |
+| 解题者新增单元测试 | **允许存在**：不再要求 `unit` 结果与 manifest 完全一致；额外新增的单元测试会被一并运行并**必须通过**（失败 → `added unit test failed`，被跳过 → `unit: test was skipped`），但**不会因数量增加被判 NOT MET**；JSON 结果包含全部单元测试项 | `verifier/lib.mjs` `evaluate()`；`verifier/run.mjs` `runUnitSuite()` |
+| UI 汇总核对 | UI 套件 `ng test` 的 vitest 汇总改为按**实际通过的 workspace 前端单测数量**核对：`total === 7 + workspaceFrontendTests`、`passed === UI 通过数 + workspaceFrontendTests`（`workspaceFrontendTests` 由独立的前端单测运行实测得出，并写入 JSON）；汇总缺失、`skipped`、`todo` 非 0 仍判 NOT MET | `verifier/lib.mjs` `evaluate()`；`verifier/run.mjs` |
+
+## 封板 2. 修复 UI baseline 失败类型识别
+
+- `parseUiOutput()` 现在同时解析 `[VERIFIER] FAIL <name> :: <detail>` 中的报错文本，并新增 `classifyUiFailure()`：
+  - `AssertionError` / `expected … to …` → `assertion`（真实断言失败）；
+  - `ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up` 等 → `infra`（基础设施异常）；
+  - 其它（`TypeError`、`ReferenceError`、运行器异常等）→ `other`；
+- `verifier.spec.ts` 的 `verify()` 打印 `${err.name}: ${err.message}`，使真实断言失败与意外运行时错误在输出中可区分；
+- `evaluate()` 在 baseline 下要求 NEW/UI-NEW 必须以 `<assertion>` 失败：`<infra>` 报「failed with an infrastructure error」，`other` 报「failed with a non-assertion error (kind: other)」，两者都判 NOT MET；
+- 实测（`VERIFICATION.md` §3）：初始 workspace 的 4 条 UI-NEW 失败均为 `<assertion>`（来自真实 `AssertionError: expected …` 文本），baseline 判定 OK；注入 `TypeError`（`VERIFIER_SELFTEST_UI_TYPEERROR=1`）后 baseline 判 NOT MET。
+
+## 封板 3. 保持撤销操作的原始 bulk-status 接口契约
+
+- `drainTicketMutations()` 只匹配 `POST /api/tickets/bulk-status`（`{ ids, status }`），不再接受逐条 `PATCH /api/tickets/:id`；
+- 允许串行或并行发送、允许按原状态分组多次调用（混合原状态撤销本就要求分别改回各自原状态），但**每次请求都必须满足 bulk-status 契约**：`ids` 为非空数组、`status ∈ {open,in_progress,done}`；
+- 撤销后额外断言「不得存在逐条 `PATCH /api/tickets/:id`」，并仍以「每个工单恢复原状态 + 结果文本含 `已撤销`」为最终判据；
+- `verifier/README.md`、`TASK.md`（F5 第 3 条本就写明再次调用 `POST /api/tickets/bulk-status`）表述一致；参考解实现（按原状态分组发 2 条 bulk-status）通过。
+
+## 封板 4. 统一 TASK.md 中初始 workspace 与参考解状态的验收表述
+
+- 验收标准第 1 条改为：「本仓库随附的 `workspace/` 是**初始解题状态**（只含既有功能，不含 F1–F5 的任何实现）；解题者在 `workspace/` 内实现 F1–F5 后，需使全部新增功能用例通过——把参考解 `reference-solution/patches/`（`backend.patch` + `frontend.patch`）应用到 `workspace/` 之后即达到该状态（REG 与新增功能用例全部通过）；
+- 验收标准第 4 条补充：「既有单元测试必须保留并通过；**可以新增自己的单元测试**（新增的测试同样必须通过，不影响验收通过）」；
+- 与文首「初始状态说明（重要）」段落（初始 workspace 只含既有功能、REG/UI-REG 全过、NEW/UI-NEW 全挂；仅应用参考解后新增功能用例全过）口径一致。
+
+## 封板 5. 最终验证（详见 `VERIFICATION.md`）
+
+- 在**一次性干净 clone（`d7acf2e`）**中用 Node v24.24.0 / npm 11.21.3 完整执行：`npm ci`（后端 280 / 前端 469 packages）→ 既有单元测试（后端 3/3、前端 2/2）→ `--mode baseline`（REG 10/10、NEW 0/19 全 `<assertion>`、UNIT 4/4，`runners: api=1 ui=1`，退出码 0）→ `apply.mjs` → `--mode solution`（33/33，`runners: api=0 ui=0`，退出码 0，`[PERF] p95_ms=0.70`）→ `git checkout/clean` 恢复 → `selftest.mjs`（36 条单测）→ `selftest.mjs --integration`（36 单测 + 10 项注入全部 `[OK]`，退出码 0）→ `git status` 干净、HEAD `d7acf2e`；
+- **两项针对性自检**：`accept: a solver adds legal extra unit tests (backend + frontend) -> solution still passes (exit 0)`（后端 +1、前端 +1 合法测试后仍退出码 0，`workspaceFrontendTests` 2→3）、`inject: a UI-NEW test fails with an unexpected TypeError (not an assertion) -> baseline NOT MET`；
+- **此前「全 PASS 但进程非零退出」的两项注入仍被拒绝**：`VERIFIER_SELFTEST_UI_EXIT_NONZERO=1`（`ui: runner exit code 1`）与 `VERIFIER_SELFTEST_CRASH_AFTER_ALL_PASS=1`（`api: runner exit code 3`）；
+- 集成注入**只在可丢弃的干净 clone 中运行**（`--integration` 会临时修改并恢复 `workspace/`，该 clone 跑完即删）；
+- 自检规模：36 条判定逻辑单测（+7）+ 10 项集成注入（+2）。
+
+## 封板 6. 正式交付准备（只读查询，未写入平台）
+
+- 最终 commit `d7acf2e325b080d5b39e539e737a0da6f0bf0e6e` 已推到公开仓库 `main`；`git ls-remote` 与 `raw.githubusercontent.com/<repo>/<sha>/…` 匿名读取均可（详见平台记录 / 交付正文 v2 草稿）；
+- 只读查询 `GET /api/v1/problems/18755`（2026-12-28 19:40 左右）：`status=submitted`、`assigned_to_me=true`、`escrow_status=funded`（8100 分 = $81）、`latest_delivery_status=submitted`、`latest_delivery_version=1`、`rework_count=0 / max_rework_rounds=3`、`delivery_channel=platform_only`、`delivery_check` 已 `checked`（读取仓库 commit `d76d6af`，5 条验收标准均 `matched`，文件 66 个/读取 9 个）；
+- 按平台文档（`docs/reference-clawhunt-events.md` §12）：「A delivery cannot be replaced while it waits for review: a new `POST .../solution` is refused until changes are asked for」——当前订单处于待审（`submitted`）状态，**平台不支持主动更新交付版本**；只有在买家/平台发出 `rework_requested`（改稿请求，`rework_count` 递增，最多 3 轮）后才能提交新版本（v2）。
+- 因此本轮**保留最终版本（`d7acf2e`），等待平台验收反馈**；v2 交付正文草稿已备好（见 `deliveries/_platform_records_18755/delivery_request_v2_draft.json`），待负责人确认后在收到改稿请求时可立即提交。未自动撤回原交付，未写入平台任何写接口。
+
+## 封板红线核对
+
+| 红线 | 状态 |
+|---|---|
+| 不再增加功能、不再重构、不再扩大测试规模 | ✅ 只改了 verifier 判定/解析、允许新增单元测试、修复 UI 失败分类、恢复 bulk-status 契约、TASK.md 表述；未新增业务用例（仍 33 项检查），自检仅 +7 单测 +2 注入 |
+| 不自动撤回原交付、不未经批准写入平台订单 | ✅ 本轮只做只读 `GET`，未调用任何 `POST/PATCH/DELETE` |
+| 不 force push | ✅ `20843e3..d7acf2e` 常规推送，历史完整 |
+| 提交最终 commit、确认公开仓库可匿名读取 | ✅ `d7acf2e325b080d5b39e539e737a0da6f0bf0e6e`，`git ls-remote` / raw 匿名可取（记录见 `VERIFICATION.md`） |
+| 交付正文引用的仓库、commit SHA、文件路径、测试数量与最终成果一致 | ⚠️ 平台上的 v1 交付正文（commit `d76d6af`、24 条用例）已过期；v2 草稿已按最终成果核对（`d7acf2e`、33 项 = 22 API + 7 UI + 4 既有单元测试），待负责人确认后在可提交时使用 |
 
 ---
 
