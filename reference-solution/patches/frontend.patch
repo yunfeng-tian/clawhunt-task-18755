@@ -1,0 +1,520 @@
+diff --git a/workspace/frontend/src/app/api.service.ts b/workspace/frontend/src/app/api.service.ts
+index c4eaf5e..daaec04 100644
+--- a/workspace/frontend/src/app/api.service.ts
++++ b/workspace/frontend/src/app/api.service.ts
+@@ -1,13 +1,22 @@
+ import { HttpClient, HttpParams } from '@angular/common/http';
+ import { Injectable, inject } from '@angular/core';
+ import type { Observable } from 'rxjs';
+-import type { Comment, TicketDetail, TicketListResponse, TicketPriority, TicketStatus } from './models';
++import type {
++  BulkStatusResponse,
++  Comment,
++  Tag,
++  TicketDetail,
++  TicketListResponse,
++  TicketPriority,
++  TicketStatus,
++} from './models';
+ 
+ export const API_BASE = '/api';
+ 
+ export interface TicketListParams {
+   q?: string;
+   status?: string;
++  tag?: string;
+   page?: number;
+   pageSize?: number;
+ }
+@@ -18,6 +27,7 @@ export interface TicketPatch {
+   status?: TicketStatus;
+   priority?: TicketPriority;
+   assignee?: string | null;
++  actor?: string;
+ }
+ 
+ @Injectable({ providedIn: 'root' })
+@@ -28,6 +38,7 @@ export class TicketApiService {
+     let httpParams = new HttpParams();
+     if (params.q) httpParams = httpParams.set('q', params.q);
+     if (params.status) httpParams = httpParams.set('status', params.status);
++    if (params.tag) httpParams = httpParams.set('tag', params.tag);
+     if (params.page !== undefined) httpParams = httpParams.set('page', String(params.page));
+     if (params.pageSize !== undefined) httpParams = httpParams.set('pageSize', String(params.pageSize));
+     return this.http.get<TicketListResponse>(`${API_BASE}/tickets`, { params: httpParams });
+@@ -48,4 +59,25 @@ export class TicketApiService {
+   listAssignees(): Observable<string[]> {
+     return this.http.get<string[]>(`${API_BASE}/assignees`);
+   }
++
++  listTags(): Observable<Tag[]> {
++    return this.http.get<Tag[]>(`${API_BASE}/tags`);
++  }
++
++  addTagToTicket(ticketId: number, tagId: number, actor?: string): Observable<{ tags: Tag[] }> {
++    return this.http.post<{ tags: Tag[] }>(`${API_BASE}/tickets/${ticketId}/tags`, actor ? { tagId, actor } : { tagId });
++  }
++
++  removeTagFromTicket(ticketId: number, tagId: number, actor?: string): Observable<{ tags: Tag[] }> {
++    let params = new HttpParams();
++    if (actor) params = params.set('actor', actor);
++    return this.http.delete<{ tags: Tag[] }>(`${API_BASE}/tickets/${ticketId}/tags/${tagId}`, { params });
++  }
++
++  bulkStatus(ids: number[], status: TicketStatus, actor?: string): Observable<BulkStatusResponse> {
++    return this.http.post<BulkStatusResponse>(
++      `${API_BASE}/tickets/bulk-status`,
++      actor ? { ids, status, actor } : { ids, status },
++    );
++  }
+ }
+diff --git a/workspace/frontend/src/app/models.ts b/workspace/frontend/src/app/models.ts
+index dbd37fe..971a7bf 100644
+--- a/workspace/frontend/src/app/models.ts
++++ b/workspace/frontend/src/app/models.ts
+@@ -16,6 +16,25 @@ export const PRIORITY_LABELS: Record<TicketPriority, string> = {
+   high: '高',
+ };
+ 
++export interface Tag {
++  id: number;
++  name: string;
++  color: string;
++  ticketCount?: number;
++}
++
++export type HistoryAction = 'status_changed' | 'tag_added' | 'tag_removed';
++
++export interface HistoryEntry {
++  id: number;
++  ticketId: number;
++  action: HistoryAction;
++  fromValue: string | null;
++  toValue: string | null;
++  actor: string;
++  createdAt: string;
++}
++
+ export interface Ticket {
+   id: number;
+   title: string;
+@@ -26,6 +45,7 @@ export interface Ticket {
+   createdAt: string;
+   updatedAt: string;
+   commentCount: number;
++  tags: Tag[];
+ }
+ 
+ export interface Comment {
+@@ -38,6 +58,7 @@ export interface Comment {
+ 
+ export interface TicketDetail extends Ticket {
+   comments: Comment[];
++  history: HistoryEntry[];
+ }
+ 
+ export interface TicketListResponse {
+@@ -46,3 +67,9 @@ export interface TicketListResponse {
+   page: number;
+   pageSize: number;
+ }
++
++export interface BulkStatusResponse {
++  updated: number[];
++  unchanged: number[];
++  notFound: number[];
++}
+diff --git a/workspace/frontend/src/app/ticket-detail/ticket-detail.ts b/workspace/frontend/src/app/ticket-detail/ticket-detail.ts
+index 9d3bdf5..5d9a5b7 100644
+--- a/workspace/frontend/src/app/ticket-detail/ticket-detail.ts
++++ b/workspace/frontend/src/app/ticket-detail/ticket-detail.ts
+@@ -1,7 +1,7 @@
+ import { Component, inject, signal } from '@angular/core';
+ import { ActivatedRoute, RouterLink } from '@angular/router';
+ import { TicketApiService } from '../api.service';
+-import { STATUSES, STATUS_LABELS, type TicketDetail, type TicketStatus } from '../models';
++import { STATUSES, STATUS_LABELS, type Tag, type TicketDetail, type TicketStatus } from '../models';
+ 
+ @Component({
+   selector: 'app-ticket-detail',
+@@ -34,6 +34,42 @@ import { STATUSES, STATUS_LABELS, type TicketDetail, type TicketStatus } from '.
+ 
+       <p class="description">{{ t.description }}</p>
+ 
++      <h3>标签</h3>
++      <div class="tag-list" data-testid="tag-list">
++        @for (tg of t.tags; track tg.id) {
++          <span class="tag">
++            {{ tg.name }}
++            <button
++              type="button"
++              [attr.aria-label]="'移除标签 ' + tg.name"
++              [attr.data-testid]="'tag-remove-' + tg.name"
++              (click)="removeTag(tg.id)"
++            >
++              ×
++            </button>
++          </span>
++        }
++        @if (t.tags.length === 0) {
++          <span class="empty">无标签</span>
++        }
++      </div>
++      <div class="tag-add">
++        <select
++          aria-label="选择要添加的标签"
++          data-testid="tag-add-select"
++          [value]="selectedTagId() ?? ''"
++          (change)="selectedTagId.set($any($event.target).value ? +$any($event.target).value : null)"
++        >
++          <option value="">选择标签</option>
++          @for (tag of allTags(); track tag.id) {
++            <option [value]="tag.id">{{ tag.name }}</option>
++          }
++        </select>
++        <button type="button" data-testid="tag-add-button" [disabled]="selectedTagId() === null" (click)="addTag()">
++          添加标签
++        </button>
++      </div>
++
+       <h3>评论（{{ t.comments.length }}）</h3>
+       <ul class="comments">
+         @for (c of t.comments; track c.id) {
+@@ -64,6 +100,18 @@ import { STATUSES, STATUS_LABELS, type TicketDetail, type TicketStatus } from '.
+         />
+         <button type="submit" [disabled]="!author().trim() || !body().trim()">添加评论</button>
+       </form>
++
++      <h3>操作历史</h3>
++      <ul class="history" data-testid="history-list">
++        @for (h of t.history; track h.id) {
++          <li data-testid="history-item">
++            {{ h.action }}：{{ h.fromValue ?? '—' }} → {{ h.toValue ?? '—' }} · {{ h.actor }} · {{ h.createdAt }}
++          </li>
++        }
++        @if (t.history.length === 0) {
++          <li class="empty">暂无历史</li>
++        }
++      </ul>
+     }
+   `,
+ })
+@@ -73,6 +121,8 @@ export class TicketDetailComponent {
+ 
+   readonly statuses = STATUSES;
+   readonly ticket = signal<TicketDetail | null>(null);
++  readonly allTags = signal<Tag[]>([]);
++  readonly selectedTagId = signal<number | null>(null);
+   readonly loadError = signal<string | null>(null);
+   readonly author = signal('');
+   readonly body = signal('');
+@@ -81,6 +131,7 @@ export class TicketDetailComponent {
+ 
+   constructor() {
+     this.load();
++    this.loadTags();
+   }
+ 
+   label(status: TicketStatus): string {
+@@ -94,12 +145,36 @@ export class TicketDetailComponent {
+     });
+   }
+ 
++  loadTags(): void {
++    this.api.listTags().subscribe({
++      next: (tags) => this.allTags.set(tags),
++      error: () => this.allTags.set([]),
++    });
++  }
++
+   changeStatus(status: TicketStatus): void {
+     this.api.updateTicket(this.ticketId, { status }).subscribe({
+       next: (t) => this.ticket.set(t),
+     });
+   }
+ 
++  addTag(): void {
++    const tagId = this.selectedTagId();
++    if (tagId === null) return;
++    this.api.addTagToTicket(this.ticketId, tagId).subscribe({
++      next: () => {
++        this.selectedTagId.set(null);
++        this.load();
++      },
++    });
++  }
++
++  removeTag(tagId: number): void {
++    this.api.removeTagFromTicket(this.ticketId, tagId).subscribe({
++      next: () => this.load(),
++    });
++  }
++
+   submitComment(): void {
+     const author = this.author().trim();
+     const body = this.body().trim();
+diff --git a/workspace/frontend/src/app/ticket-list/ticket-list.ts b/workspace/frontend/src/app/ticket-list/ticket-list.ts
+index 123a5e6..6e1c8e9 100644
+--- a/workspace/frontend/src/app/ticket-list/ticket-list.ts
++++ b/workspace/frontend/src/app/ticket-list/ticket-list.ts
+@@ -1,7 +1,7 @@
+ import { Component, computed, inject, signal } from '@angular/core';
+ import { RouterLink } from '@angular/router';
+ import { TicketApiService } from '../api.service';
+-import { STATUSES, STATUS_LABELS, type Ticket, type TicketStatus } from '../models';
++import { STATUSES, STATUS_LABELS, type Tag, type Ticket, type TicketStatus } from '../models';
+ 
+ @Component({
+   selector: 'app-ticket-list',
+@@ -23,33 +23,93 @@ import { STATUSES, STATUS_LABELS, type Ticket, type TicketStatus } from '../mode
+       </select>
+     </section>
+ 
++    <section class="tag-filter" data-testid="tag-filter" aria-label="按标签筛选">
++      @for (tg of tags(); track tg.id) {
++        <button
++          type="button"
++          class="tag-chip"
++          [class.active]="selectedTag() === tg.name"
++          [attr.aria-pressed]="selectedTag() === tg.name"
++          [attr.data-testid]="'tag-chip-' + tg.name"
++          (click)="onTagClick(tg.name)"
++        >
++          {{ tg.name }}
++        </button>
++      }
++    </section>
++
++    <section class="bulk-bar" aria-label="批量操作">
++      <span>已选 {{ selectedCount() }} 条</span>
++      <select
++        aria-label="批量目标状态"
++        data-testid="bulk-status-select"
++        [value]="bulkStatus()"
++        (change)="bulkStatus.set($any($event.target).value)"
++      >
++        @for (s of statuses; track s) {
++          <option [value]="s">{{ label(s) }}</option>
++        }
++      </select>
++      <button type="button" data-testid="bulk-apply" [disabled]="selectedCount() === 0" (click)="applyBulk()">
++        批量改状态
++      </button>
++      <button type="button" data-testid="bulk-undo" [disabled]="!canUndo()" (click)="undoBulk()">
++        撤销上一次批量操作
++      </button>
++      <span data-testid="bulk-result">{{ bulkResult() }}</span>
++    </section>
++
+     <p class="summary">共 {{ total() }} 条 · 第 {{ page() }} / {{ totalPages() }} 页</p>
+ 
+     <table class="ticket-table">
+       <thead>
+         <tr>
++          <th>
++            <input
++              type="checkbox"
++              aria-label="全选当前页"
++              data-testid="select-all"
++              [checked]="allSelected()"
++              (change)="toggleSelectAll()"
++            />
++          </th>
+           <th>#</th>
+           <th>标题</th>
+           <th>状态</th>
+           <th>优先级</th>
+           <th>经办人</th>
++          <th>标签</th>
+           <th>评论</th>
+         </tr>
+       </thead>
+       <tbody>
+         @for (t of tickets(); track t.id) {
+           <tr>
++            <td>
++              <input
++                type="checkbox"
++                [attr.aria-label]="'选择工单 ' + t.id"
++                [attr.data-testid]="'ticket-select-' + t.id"
++                [checked]="isSelected(t.id)"
++                (change)="toggleSelect(t.id)"
++              />
++            </td>
+             <td>{{ t.id }}</td>
+             <td><a [routerLink]="['/tickets', t.id]">{{ t.title }}</a></td>
+             <td>{{ label(t.status) }}</td>
+             <td>{{ t.priority }}</td>
+             <td>{{ t.assignee ?? '未指派' }}</td>
++            <td>
++              @for (tg of t.tags; track tg.id) {
++                <span class="tag">{{ tg.name }}</span>
++              }
++            </td>
+             <td>{{ t.commentCount }}</td>
+           </tr>
+         }
+         @if (tickets().length === 0) {
+           <tr>
+-            <td colspan="6" class="empty">没有匹配的工单</td>
++            <td colspan="8" class="empty">没有匹配的工单</td>
+           </tr>
+         }
+       </tbody>
+@@ -66,16 +126,31 @@ export class TicketListComponent {
+ 
+   readonly statuses = STATUSES;
+   readonly tickets = signal<Ticket[]>([]);
++  readonly tags = signal<Tag[]>([]);
++  readonly selectedTag = signal('');
+   readonly total = signal(0);
+   readonly page = signal(1);
+   readonly pageSize = signal(10);
+   readonly q = signal('');
+   readonly status = signal('');
+   readonly loading = signal(false);
++  readonly selectedIds = signal<Set<number>>(new Set<number>());
++  readonly bulkStatus = signal<TicketStatus>('in_progress');
++  readonly bulkResult = signal('');
++  readonly canUndo = signal(false);
++
+   readonly totalPages = computed(() => Math.max(1, Math.ceil(this.total() / this.pageSize())));
++  readonly selectedCount = computed(() => this.selectedIds().size);
++  readonly allSelected = computed(() => {
++    const items = this.tickets();
++    return items.length > 0 && items.every((t) => this.selectedIds().has(t.id));
++  });
++
++  private lastBulk: Array<{ id: number; prevStatus: TicketStatus }> = [];
+ 
+   constructor() {
+     this.load();
++    this.loadTags();
+   }
+ 
+   label(status: TicketStatus): string {
+@@ -85,7 +160,13 @@ export class TicketListComponent {
+   load(): void {
+     this.loading.set(true);
+     this.api
+-      .listTickets({ q: this.q().trim(), status: this.status(), page: this.page(), pageSize: this.pageSize() })
++      .listTickets({
++        q: this.q().trim(),
++        status: this.status(),
++        tag: this.selectedTag(),
++        page: this.page(),
++        pageSize: this.pageSize(),
++      })
+       .subscribe({
+         next: (res) => {
+           this.tickets.set(res.items);
+@@ -96,6 +177,13 @@ export class TicketListComponent {
+       });
+   }
+ 
++  loadTags(): void {
++    this.api.listTags().subscribe({
++      next: (tags) => this.tags.set(tags),
++      error: () => this.tags.set([]),
++    });
++  }
++
+   onSearchInput(value: string): void {
+     this.q.set(value);
+     this.page.set(1);
+@@ -108,6 +196,12 @@ export class TicketListComponent {
+     this.load();
+   }
+ 
++  onTagClick(name: string): void {
++    this.selectedTag.update((current) => (current === name ? '' : name));
++    this.page.set(1);
++    this.load();
++  }
++
+   prevPage(): void {
+     if (this.page() > 1) {
+       this.page.update((p) => p - 1);
+@@ -121,4 +215,82 @@ export class TicketListComponent {
+       this.load();
+     }
+   }
++
++  isSelected(id: number): boolean {
++    return this.selectedIds().has(id);
++  }
++
++  toggleSelect(id: number): void {
++    const next = new Set(this.selectedIds());
++    if (next.has(id)) {
++      next.delete(id);
++    } else {
++      next.add(id);
++    }
++    this.selectedIds.set(next);
++  }
++
++  toggleSelectAll(): void {
++    const all = this.allSelected();
++    const next = new Set(this.selectedIds());
++    for (const t of this.tickets()) {
++      if (all) {
++        next.delete(t.id);
++      } else {
++        next.add(t.id);
++      }
++    }
++    this.selectedIds.set(next);
++  }
++
++  applyBulk(): void {
++    const ids = [...this.selectedIds()];
++    if (ids.length === 0) return;
++    const target = this.bulkStatus();
++    const current = this.tickets();
++    const previous = ids
++      .map((id) => ({ id, prevStatus: current.find((t) => t.id === id)?.status }))
++      .filter((x): x is { id: number; prevStatus: TicketStatus } => x.prevStatus !== undefined);
++
++    this.api.bulkStatus(ids, target).subscribe({
++      next: (res) => {
++        this.lastBulk = previous.filter((p) => res.updated.includes(p.id));
++        this.canUndo.set(this.lastBulk.length > 0);
++        this.bulkResult.set(
++          `已更新 ${res.updated.length} 条，未变化 ${res.unchanged.length} 条，未找到 ${res.notFound.length} 条`,
++        );
++        this.selectedIds.set(new Set<number>());
++        this.load();
++      },
++      error: () => this.bulkResult.set('批量更新失败'),
++    });
++  }
++
++  undoBulk(): void {
++    if (this.lastBulk.length === 0) return;
++    const groups = new Map<TicketStatus, number[]>();
++    for (const item of this.lastBulk) {
++      const list = groups.get(item.prevStatus) ?? [];
++      list.push(item.id);
++      groups.set(item.prevStatus, list);
++    }
++    const entries = [...groups.entries()];
++    let remaining = entries.length;
++    for (const [status, ids] of entries) {
++      this.api.bulkStatus(ids, status).subscribe({
++        next: () => {
++          remaining -= 1;
++          if (remaining === 0) {
++            this.lastBulk = [];
++            this.canUndo.set(false);
++            this.bulkResult.set('已撤销上一次批量操作');
++            this.load();
++          }
++        },
++        error: () => {
++          this.bulkResult.set('撤销失败');
++        },
++      });
++    }
++  }
+ }

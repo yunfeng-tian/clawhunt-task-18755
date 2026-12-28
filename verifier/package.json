@@ -1,0 +1,11 @@
+{
+  "name": "ticket-board-verifier",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Black-box verifier for the NestJS + Angular ticket board feature task",
+  "scripts": {
+    "verify:baseline": "node run.mjs --mode baseline",
+    "verify:solution": "node run.mjs --mode solution"
+  }
+}
