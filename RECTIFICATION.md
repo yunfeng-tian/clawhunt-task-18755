@@ -1,4 +1,89 @@
-# 第二轮审查整改清单（RECTIFICATION）
+# 审查整改清单（RECTIFICATION）— 第二轮 + 第三轮最终收口
+
+- 第三轮审查基线：`b68a882375bb045e7e9e6073fe644dccf7df90dc`（第二轮整改后的 HEAD）
+- 第三轮被验证提交：`49cdcbc08d44d77e15cff5dc719cbabc5d887fa9`（+ 本文件 / `VERIFICATION.md` 所在的文档 commit）
+- 首次交付基线：`d76d6af803064c68f6a15cfaaf5d0ae51c392021`
+- 范围：仅解决剩余验收风险；**未增加业务功能、未重构架构、未引入外部服务、未 force push、未删除首次交付记录、未重新提交 ClawHunt 平台订单**
+- `workspace/` 始终保持初始解题状态（第三轮未改动 `workspace/` 任何文件；参考解只存在于 `reference-solution/patches/`）
+
+---
+
+# 第三轮：最终收口整改（P0 + P1）
+
+## P0-1 / P0-2 子进程退出码、异常终止、运行器错误纳入判定
+
+| 要求 | 整改 | 位置 |
+|---|---|---|
+| API、UI 子进程的退出码、异常终止、运行器错误必须纳入最终验收判定 | 新增 `checkRunner()`：每个子进程都有 `runner: { exitCode, signal, error }`；`error`（启动失败）、`signal`（被信号终止）、退出码不等于期望值都会写入 reasons 并导致 NOT MET | `verifier/lib.mjs` `evaluate()` / `checkRunner()`；`verifier/run.mjs`（`runApiSuite` / `runUiSuite` 返回 `runner`） |
+| solution/submission 模式下，即使所有预定测试打印 PASS，只要进程异常退出或退出码非零，必须 NOT MET | `checkRunner()` 在 `baseline` 期望退出码 **1**（有失败用例时的正常退出码），在 `solution`/`submission` 期望 **0**；与用例 PASS/FAIL 结果无关 | `verifier/lib.mjs` |
+| baseline 区分断言失败、基础设施异常、测试运行器异常，不得统一归类为断言失败 | `parseTap()` 仍按 `ERR_ASSERTION` / `AssertionError` → `assertion`，连接类错误 → `infra`，其余 → `other`；`evaluate()` 在 baseline 下要求 NEW/UI-NEW 必须 `<assertion>` 失败：`<infra>`（基础设施异常）与 `other`（运行器/其它异常）都判 NOT MET，并给出不同措辞的 reason；baseline 模式下 runner 退出码非 1（例如被信号杀死、崩溃 7、或有失败却退出 0）同样 NOT MET | `verifier/lib.mjs` `parseTap()` / `evaluate()` |
+
+## P0-3 / P0-4 严格核对测试汇总、清单、通过/失败/跳过/取消数量与运行器最终结果
+
+| 要求 | 整改 | 位置 |
+|---|---|---|
+| 严格核对测试清单 | `manifest.json`（`verifier-manifest-v3`）给出全部检查项名称与分组；`checkSuite()` 逐条核对缺失 / 重复 / 多出未知用例 / 数量不符 / 被 skip | `verifier/manifest.json`、`verifier/lib.mjs` |
+| 严格核对测试汇总 | API TAP：必须存在计划行 `1..N`（且 `N === 解析出的用例数`）、`# tests` / `# pass` / `# fail` / `# cancelled` / `# skipped` / `# todo`；`tests`/`pass`/`fail` 必须与解析结果一一相等，`cancelled`/`skipped`/`todo` 必须为 0，`tests` 还必须等于 manifest 的用例总数 | `verifier/lib.mjs` `parseTap()` / `evaluate()` |
+| 严格核对 UI 运行器最终结果 | `parseVitestSummary()` 解析 `ng test` 的 `Tests  N passed (N)`；要求 `total === verifier UI 用例数(7) + 既有前端 spec(2)`、`passed === UI 通过数 + 2`、`failed === UI 失败数`、`skipped`/`todo` 为 0；汇总行缺失同样 NOT MET | `verifier/lib.mjs` / `verifier/run.mjs` |
+
+## P0-5 既有单元测试的独立验收
+
+- `run.mjs` 新增 `runUnitSuite()`：后端 `npx vitest run --reporter=json --outputFile=…`（3 条用例逐个进入结果，任一失败/跳过/todo 或 JSON 缺失或运行器退出码非 0 → 判 NOT MET）；前端在 verifier spec 复制进去**之前**跑 `npx ng test --watch=false`，要求 `Tests 2 passed (2)` 且退出码 0；
+- 4 项进入 `manifest.json` 的 `unit` 段（3 条后端用例名 + `UNIT-FRONTEND existing unit tests`，`frontendCount: 2`），在 baseline / solution / submission 三种模式下都必须通过；
+- 输出新增 `UNIT: 4/4 pass` 与 `runners: api=… ui=…` 两行，JSON 增加 `unit`、`runners`、`tapSummary`、`uiSummary` 字段。
+
+## P0-6 新增 3 类真实故障注入（全部被拒绝）
+
+| 指令要求的注入 | 实现 | 结果 |
+|---|---|---|
+| 全部 33 项结果显示通过，但 UI 测试进程返回非零退出码 | `verifier/ui/verifier.spec.ts` 的 `afterAll` 钩子读取 `VERIFIER_SELFTEST_UI_EXIT_NONZERO=1` 后抛错（全部 `[VERIFIER] PASS` 行已经打印完） | 「inject: all 33 results PASS but UI runner exits non-zero -> NOT MET」（reason 含 `ui: runner exit code 1`） |
+| 测试程序输出完整通过标记后异常退出 | `verifier/api.test.mjs` 的 `after()` 钩子读取 `VERIFIER_SELFTEST_CRASH_AFTER_ALL_PASS=1` 后 `process.exit(3)`（TAP 已输出全部用例） | 「inject: test program prints every PASS mark then exits abnormally -> NOT MET」 |
+| baseline 出现非预期的基础设施异常 | ① `main.ts` 注入 `throw new Error('selftest: crash on start')`（启动即崩溃，baseline `--skip-ui` 运行）；② 后端注入语法错误使构建失败 | 「inject: backend crashes on start -> baseline NOT MET (infra anomaly)」「inject: backend build broken -> NOT MET with an infra reason」 |
+
+自检规模从「15 条判定逻辑单测 + 4 项注入」扩到 **29 条单测 + 8 项注入**（`node verifier/selftest.mjs --integration` 全部 `[OK]`，退出码 0）。
+
+## P1-1 混合原始状态撤销：以最终恢复状态为判据
+
+`verifier/ui/verifier.spec.ts` 用 `drainTicketMutations()` 取代「必须恰好 2 条 `bulk-status` 请求」的断言：循环匹配
+`POST /api/tickets/bulk-status` **或** `PATCH /api/tickets/:id`，串行（一轮一条）或并行（一轮多条）都接受，把每条请求应用到
+测试内的服务端状态模型；最终只断言「每个工单恢复到各自原状态」以及结果文本含 `已撤销`，并要求至少发出过一条状态变更请求。
+
+## P1-2 标签增删：允许本地更新或刷新策略
+
+`drainDetailFollowUps()` 在 `DELETE` / `POST /tickets/:id/tags` 之后 flush 任意后续 GET（`GET /api/tickets/:id`、`GET /api/tickets/:id/history`、`GET /api/tags`），
+不要求实现走哪条内部路径；最终以 DOM 上受影响的标签是否出现/消失为准。同时把 HTTP 响应改为「每次返回全新 JSON 对象」（`json()` 深拷贝），
+与真实后端行为一致（避免测试复用同一个可变对象造成组件信号不可见更新的假象）。
+
+## P1-3 恢复「批量结果数组保持输入顺序」契约 + 断言
+
+- `TASK.md`：`ids` 中重复的 id 只计一次；各结果数组 **保持输入顺序**（按 `ids` 的出现顺序，重复 id 只计一次），不得重复、不得遗漏；
+- `verifier/api.test.mjs`：`NEW bulk status happy path with unchanged and notFound` 与 `NEW bulk status mixed original statuses` 均用 `assert.deepEqual(updated, [按输入顺序的 id])` 断言顺序；
+- `verifier/README.md` 中「顺序不限」的旧表述同步改为「保持输入顺序」。
+
+## P1-4 明确初始 workspace 不含新功能
+
+`TASK.md` 新增「初始状态说明（重要）」：`workspace/` 只包含既有功能（工单 CRUD、评论、搜索、状态筛选、分页），**不含** F1–F5 的任何实现（没有 `/api/tags`、`/api/tickets/bulk-status`、`/api/tickets/:id/history`，没有 `tags`/`history` 字段与对应界面）；初始状态下 REG/UI-REG 全过、NEW/UI-NEW 全挂，只有应用 `reference-solution/` 后新增功能用例才全部通过。
+
+## 第三轮最终复现（详见 `VERIFICATION.md`）
+
+- Node.js **v24.24.0**（npm 11.21.3）：`npm ci` 无 `EBADENGINE`；后端 `added 280 packages`、前端 `added 469 packages`；
+- 干净 clone（`49cdcbc`）→ `npm ci` → 既有单元测试（后端 3/3、前端 2/2）→ `--mode baseline`（REG 10/10、NEW 0/19 全为 `<assertion>`、UNIT 4/4，`runners: api=1 ui=1`，退出码 0）→ `apply.mjs`（9 files, +751/-46）→ `--mode solution`（33/33，`runners: api=0 ui=0`，退出码 0，`[PERF] p95_ms=0.70`）→ `git checkout/clean` 恢复初始 workspace → `selftest.mjs`（29 单测）→ `selftest.mjs --integration`（29 单测 + 8 注入，全部 `[OK]`，退出码 0）→ `git status` 干净；
+- `VERIFICATION.md` 已替换为本轮真实命令、输出、退出码、提交号与 Node 版本。
+
+## 交付红线核对
+
+| 红线 | 状态 |
+|---|---|
+| 不增加业务功能 | ✅ 第三轮未改 `workspace/` 与 `reference-solution/`，仅改 verifier、TASK.md 契约措辞与文档 |
+| 不重构前后端架构 | ✅ 同上 |
+| 不增加外部运行服务 | ✅ 仍然只有本地 SQLite 文件，无任何外部服务 |
+| 不 force push、不删除首次交付记录 | ✅ `b68a882..49cdcbc` 普通推送，历史完整保留 |
+| 完成 GitHub 提交后申请最后一次外部复核 | ✅ 提交完成后输出申请（不调用平台写接口） |
+| 未经负责人确认不自动重新提交 ClawHunt 订单 | ✅ 本轮只推 GitHub 仓库 |
+
+---
+
+# 第二轮审查整改清单（历史记录，保持原文）
 
 - 基线 commit：`d76d6af803064c68f6a15cfaaf5d0ae51c392021`
 - 范围：仅修复验收漏洞、补验收覆盖、重新验证与归档；**未扩大原订单功能范围、未重构架构、未新增 Docker/PostgreSQL 等外部服务、未 force push**
@@ -46,7 +131,7 @@
 
 ### 5. 检查/放宽超出 TASK.md 契约的内部实现限制
 
-- `bulk-status` 的 `updated`/`unchanged`/`notFound` 改为**集合比较（顺序不限）**，`TASK.md` 同步写明「顺序不限，不得重复、不得遗漏」；
+- `bulk-status` 的 `updated`/`unchanged`/`notFound` 改为**集合比较（顺序不限）**，`TASK.md` 同步写明「顺序不限，不得重复、不得遗漏」；（**第三轮已按审查意见恢复为「保持输入顺序」并加断言，见第三轮 P1-3**）
 - UI `bulk-status` 请求体只校验 `ids`（顺序无关）与 `status`，**允许实现附带 `actor` 等可选字段**；
 - UI `POST /tickets/:id/tags` 只校验 `tagId`（不限制额外字段）；列表刷新只要求发出 `GET /api/tickets`（不限制是否额外刷新 `/api/tags`）；
 - 未降低正确性：校验/幂等/原子性/顺序/历史完整性断言保留并加强。
@@ -61,7 +146,7 @@
 ### 7. 干净工作区 `npm ci` 与依赖/Node 兼容性
 
 - 从 GitHub 重新 clone 到干净目录 → 后端/前端分别 `npm ci` → 成功；`package-lock.json` 锁定版本生效；
-- Node 兼容性：`better-sqlite3@13.2.0` 要求 `>=22`，Angular CLI 21 要求 `^20.19 || ^22.12 || >=24` → 交集 `^22.12.0 || >=24.0.0`，已在两个 `package.json` 的 `engines` 中声明（实测 Node v24.14.1）。
+- Node 兼容性：`better-sqlite3@13.2.0` 要求 `>=22`，Angular CLI 21 要求 `^20.19 || ^22.12 || >=24` → 交集 `^22.12.0 || >=24.0.0`，已在两个 `package.json` 的 `engines` 中声明（第二轮实测 Node v24.14.1；**第三轮改用 v24.24.0**）。
 
 ### 8. 完整复核
 
@@ -72,7 +157,7 @@
 
 ### 9. 文档一致
 
-- 同步校对 `TASK.md`、`README.md`、`verifier/README.md`、`reference-solution/README.md`、`workspace/README.md`、`sources.md`：命令、用例数量（29）、退出码（0/1/2/3）、Node engines、`apply.mjs` 与手工 `git apply` 命令保持一致。
+- 同步校对 `TASK.md`、`README.md`、`verifier/README.md`、`reference-solution/README.md`、`workspace/README.md`、`sources.md`：命令、用例数量（第二轮为 29，**第三轮为 33 = 22 API + 7 UI + 4 既有单元测试**）、退出码（0/1/2/3）、Node engines、`apply.mjs` 与手工 `git apply` 命令保持一致。
 
 ## 交付限制核对
 

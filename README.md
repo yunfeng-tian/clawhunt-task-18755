@@ -1,9 +1,9 @@
 # 工单管理系统 · 标签体系 + 组合筛选 + 批量改状态与操作历史（NestJS + Angular 全栈功能开发题包）
 
 > 一份**完整、可运行、可判分**的「真实开发场景 · 全栈任务」评测题：
-> 初始 workspace（既有工单系统，功能完好）+ 任务说明 + 参考解补丁 + 独立 verifier（29 条用例，fail-closed）。
+> 初始 workspace（既有工单系统，功能完好）+ 任务说明 + 参考解补丁 + 独立 verifier（33 项检查：22 API + 7 UI + 4 既有单元测试，fail-closed）。
 >
-> 第二轮整改（外部审查整改指令 v2）的变更清单见 `RECTIFICATION.md`；全部真实运行记录见 `VERIFICATION.md`。
+> 第二轮与第三轮（最终收口）整改的变更清单见 `RECTIFICATION.md`；全部真实运行记录见 `VERIFICATION.md`。
 
 ## 仓库结构
 
@@ -12,7 +12,7 @@
 ├── TASK.md                      任务说明（给解题者看的需求、接口契约、验收标准）
 ├── README.md                    本文件（题包总览 + 复现命令）
 ├── VERIFICATION.md              真实运行记录（命令、退出码、原始输出、环境版本）
-├── RECTIFICATION.md             第二轮审查整改清单（问题 → 修改 → 证据）
+├── RECTIFICATION.md             第二 / 三轮审查整改清单（问题 → 修改 → 证据）
 ├── sources.md                   来源与授权说明（原创声明、依赖许可证清单）
 ├── LICENSE                      MIT
 ├── workspace/                   ★ 初始 workspace（解题起点）
@@ -25,9 +25,9 @@
 │   └── patches/{backend,frontend}.patch
 └── verifier/                    ★ 独立验收脚本（黑盒 API + UI 测试 + 清单 + 自检）
     ├── README.md
-    ├── manifest.json            29 条用例的名称与分组（run.mjs 据此 fail-closed 校验）
-    ├── lib.mjs                  解析与判定逻辑（evaluate / parseTap / parseUiOutput）
-    ├── run.mjs                  编排器（fail-closed）
+    ├── manifest.json            33 项检查的名称与分组（含 4 项既有单元测试；run.mjs 据此 fail-closed 校验）
+    ├── lib.mjs                  解析与判定逻辑（evaluate / parseTap / parseUiOutput / parseVitestSummary）
+    ├── run.mjs                  编排器（fail-closed：用例清单 + 子进程退出码/信号 + TAP 计划与汇总 + vitest 汇总）
     ├── api.test.mjs             API 套件（22 条）
     ├── ui/verifier.spec.ts      UI 套件（7 条）
     ├── selftest.mjs             verifier 故障注入自检
@@ -43,8 +43,8 @@
 | 项 | 值 |
 |---|---|
 | 操作系统 | Windows 11 家庭中文版（x64, NT 10.0.26300） |
-| Node.js | v24.14.1（`package.json` 的 `engines`：`^22.12.0 \|\| >=24.0.0`） |
-| npm | 11.11.0 |
+| Node.js | v24.24.0（`package.json` 的 `engines`：`^22.12.0 \|\| >=24.0.0`） |
+| npm | 11.21.3 |
 | 后端 | NestJS 12.0.1 / TypeScript 6.0.2 / better-sqlite3 13.2.0（SQLite 内置）/ vitest 5.1.2 |
 | 前端 | Angular 21.2.x / TypeScript 5.9.x / vitest 4.1.x + jsdom（`@angular/build:unit-test`） |
 | 外部服务 | 无（SQLite 本地文件，无数据库服务/网络依赖） |
@@ -75,14 +75,14 @@ cd workspace/frontend && npm run build
 # 初始 workspace：既有回归（REG）必须全过，新功能（NEW）必须全挂
 node verifier/run.mjs --mode baseline --target workspace
 
-# 参考解：把补丁打到 workspace 后，29 条用例必须全部通过
+# 参考解：把补丁打到 workspace 后，33 项检查（22 API + 7 UI + 4 既有单元测试）必须全部通过
 node reference-solution/apply.mjs --target workspace
 node verifier/run.mjs --mode solution --target workspace
 
 # 恢复初始状态（如仓库是 git 仓库）
 git checkout -- workspace && git clean -fd workspace
 
-# verifier 自检（含故障注入；--integration 约 1–2 分钟）
+# verifier 自检（29 条判定逻辑单测 + 真实故障注入；--integration 约 5–10 分钟）
 node verifier/selftest.mjs --integration
 ```
 
@@ -90,20 +90,21 @@ node verifier/selftest.mjs --integration
 
 实测结果（完整原始输出见 `VERIFICATION.md`）：
 
-| 运行 | API 套件（22 条 = 7 REG + 15 NEW） | UI 套件（7 条 = 3 UI-REG + 4 UI-NEW） | 退出码 | 判定 |
-|---|---|---:|---:|---|
-| `--mode baseline`（初始 workspace） | REG 7/7 通过；NEW 0/15 通过 | UI-REG 3/3 通过；UI-NEW 0/4 通过 | 0 | VERDICT: OK（REG 10/10，NEW 0/19） |
-| `--mode solution`（参考解） | REG 7/7、NEW 15/15 通过 | UI-REG 3/3、UI-NEW 4/4 通过 | 0 | VERDICT: OK（29/29） |
-| `selftest --integration` | 15 条单测 + 4 条真实故障注入 | — | 0 | selftest: ALL OK |
+| 运行 | API 套件（22 条 = 7 REG + 15 NEW） | UI 套件（7 条 = 3 UI-REG + 4 UI-NEW） | 既有单元测试（4 项） | 退出码 | 判定 |
+|---|---|---|---:|---:|---|
+| `--mode baseline`（初始 workspace） | REG 7/7 通过；NEW 0/15 通过（全为 `<assertion>`） | UI-REG 3/3 通过；UI-NEW 0/4 通过 | 4/4 通过 | 0 | VERDICT: OK（REG 10/10，NEW 0/19，UNIT 4/4；`runners: api=1 ui=1`） |
+| `--mode solution`（参考解） | REG 7/7、NEW 15/15 通过 | UI-REG 3/3、UI-NEW 4/4 通过 | 4/4 通过 | 0 | VERDICT: OK（33/33；`runners: api=0 ui=0`） |
+| `selftest`（单测） | 29 条判定逻辑单测 | — | — | 0 | selftest: ALL OK (unit only) |
+| `selftest --integration` | 29 条单测 + 8 项真实故障注入 | — | — | 0 | selftest: ALL OK (unit + integration) |
 
 ## 验收标准对照
 
 | 验收标准 | 如何满足 |
 |---|---|
-| 1. 题目完整：任务说明、初始 workspace、参考解、verifier 齐全 | `TASK.md` + `workspace/`（可运行、既有功能全绿、新功能未实现）+ `reference-solution/`（补丁，打好后全绿）+ `verifier/`（29 条用例 + manifest + 自检） |
+| 1. 题目完整：任务说明、初始 workspace、参考解、verifier 齐全 | `TASK.md` + `workspace/`（可运行、既有功能全绿、新功能未实现）+ `reference-solution/`（补丁，打好后全绿）+ `verifier/`（33 项检查 + manifest + 自检） |
 | 2. 环境可独立启动并稳定复现 | `npm ci` 后 `npm run build` + `node dist/main.js` 即可；SQLite 本地文件 + 固定种子；无外部服务；verifier 每次使用随机端口 + 全新临时数据库；`package-lock.json` 锁定版本 |
-| 3. verifier 独立设计、覆盖功能与回归、含正确性检查与交互/性能 | API 22 条（7 REG + 15 NEW：功能/边界/非法入参/原子性/幂等/顺序/三条件组合/混合原状态/动态数据）+ UI 7 条（交互：标签筛选、批量改状态与混合状态撤销、当前页选择清空、标签编辑与历史）+ 性能护栏（过滤列表 20 次请求 p95 < 500ms，实测值记录在 `VERIFICATION.md`） |
-| 4. 不完整实现与规避测试不通过；不同正确实现均通过 | 断言只走 HTTP 与 DOM 契约（见 `verifier/README.md` 专门说明）；`manifest.json` + fail-closed 编排器保证缺用例/重复/基础设施失败均不会被放行；部分实现会挂对应用例；写死响应 / 删改既有测试会在回归与动态数据用例上失败；存储与实现方式自由 |
+| 3. verifier 独立设计、覆盖功能与回归、含正确性检查与交互/性能 | API 22 条（7 REG + 15 NEW：功能/边界/非法入参/原子性/幂等/顺序/三条件组合/混合原状态/动态数据）+ UI 7 条（交互：标签筛选、批量改状态与混合状态撤销、当前页选择清空、标签编辑与历史）+ 既有单元测试 4 项（后端 3 + 前端 1 组/2 spec，防止改坏或删除既有测试）+ 性能护栏（过滤列表 20 次请求 p95 < 500ms，实测值记录在 `VERIFICATION.md`） |
+| 4. 不完整实现与规避测试不通过；不同正确实现均通过 | 断言只走 HTTP 与 DOM 契约（见 `verifier/README.md` 专门说明）；`manifest.json` + fail-closed 编排器保证缺用例/重复/基础设施失败均不会被放行，并把 API / UI 子进程的退出码、信号终止、TAP 计划与汇总、vitest 汇总以及既有单元测试全部纳入判定（全部 PASS 但进程非零退出同样判 NOT MET）；部分实现会挂对应用例；写死响应 / 删改既有测试会在回归与动态数据用例上失败；存储与实现方式自由 |
 | 5. 附来源与授权说明 | `sources.md`（原创声明、合成种子数据、依赖许可证清单）+ `LICENSE`（MIT，覆盖 AI 模型训练与评测并允许改写加工） |
 
 ## 参考解与「其它正确实现」

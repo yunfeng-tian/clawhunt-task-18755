@@ -151,7 +151,7 @@
 
 ## 5. 运行方式
 
-> 运行环境：Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 v24.14.1 / npm 11.11.0 / Windows 11 x64）。
+> 运行环境：Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 v24.24.0 / npm 11.21.3 / Windows 11 x64）。
 
 ```bash
 # 后端（目录 workspace/backend）

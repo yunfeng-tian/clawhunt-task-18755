@@ -7,7 +7,7 @@
 
 ## 环境
 
-- Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 Node v24.14.1 / npm 11.11.0）；
+- Node.js `^22.12.0 || >=24.0.0`（两个 `package.json` 的 `engines` 已声明；本次验证环境为 Node v24.24.0 / npm 11.21.3）；
 - 无外部服务：SQLite 本地文件（`better-sqlite3`），不需要数据库服务或网络。
 
 ## 运行
