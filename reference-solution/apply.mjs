@@ -4,13 +4,16 @@
  *
  *   node reference-solution/apply.mjs [--target ../workspace]
  *
- * The patches are unified diffs rooted at "workspace/...", so they are applied with
- * `git apply -p2` from inside the target workspace directory (git is used only as a
- * patch tool; the target does not need to be a git repository).
+ * The patches are unified diffs rooted at "workspace/...".
+ * git is used only as a patch tool. We run it from the target's parent directory and
+ * prepend the target's own name with --directory, so the patch lands in
+ * <target>/backend and <target>/frontend (this also works when the target is the
+ * "workspace" folder of a git repository, where git otherwise resolves patch paths
+ * relative to the repository root).
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -25,13 +28,17 @@ if (!existsSync(target)) {
   process.exit(2);
 }
 
+const cwd = dirname(target);
+const dirArg = `--directory=${basename(target)}`;
+
 for (const patch of patches) {
-  const check = spawnSync('git', ['apply', '--check', '-p2', '--ignore-whitespace', patch], { cwd: target, encoding: 'utf8' });
+  const gitArgs = ['apply', '-p2', dirArg, '--ignore-whitespace', patch];
+  const check = spawnSync('git', [...gitArgs.slice(0, 2), '--check', ...gitArgs.slice(2)], { cwd, encoding: 'utf8' });
   if (check.status !== 0) {
     console.error(`patch does not apply cleanly: ${patch}\n${check.stderr}`);
     process.exit(1);
   }
-  const apply = spawnSync('git', ['apply', '-p2', '--ignore-whitespace', patch], { cwd: target, encoding: 'utf8' });
+  const apply = spawnSync('git', gitArgs, { cwd, encoding: 'utf8' });
   if (apply.status !== 0) {
     console.error(`failed to apply ${patch}\n${apply.stderr}`);
     process.exit(1);
