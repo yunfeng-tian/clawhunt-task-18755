@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.angular/
+out-tsc/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+workspace/backend/data/
+tmp_smoke.mjs
+*.tsbuildinfo 
