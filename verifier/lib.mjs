@@ -77,19 +77,55 @@ export function parseTap(text) {
 }
 
 /**
- * Parse the `[VERIFIER] PASS|FAIL <name>` lines printed by verifier/ui/verifier.spec.ts.
- * Returns { results: [{ name, ok, skipped: false, failureKind }] }.
+ * Classify the failure message printed by verifier/ui/verifier.spec.ts (`[VERIFIER] FAIL <name> :: <detail>`).
+ *   'assertion' - a real expect() failure (AssertionError / "expected ... to ...");
+ *   'infra'     - connection-style error (backend unreachable, timeout ...);
+ *   'other'     - anything else: unexpected TypeError / ReferenceError / runner errors ...
+ */
+export function classifyUiFailure(message) {
+  const msg = String(message ?? '');
+  if (!msg.trim()) return 'other';
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|fetch failed|socket hang up/i.test(msg)) return 'infra';
+  if (/AssertionError/.test(msg)) return 'assertion';
+  if (/\bexpected\b[\s\S]*\bto\b/i.test(msg)) return 'assertion';
+  if (/\btoBe[A-Z]\w*\b|\btoEqual\b|\btoContain\b|\btoMatch\b/.test(msg)) return 'assertion';
+  return 'other';
+}
+
+/**
+ * Parse the `[VERIFIER] PASS|FAIL <name> :: <detail>` lines printed by verifier/ui/verifier.spec.ts.
+ * Returns { results: [{ name, ok, skipped: false, failureKind, detail }] }.
+ * `failureKind` is classified from the printed error detail, so an unexpected TypeError / runtime
+ * error is NOT reported as an assertion failure.
  */
 export function parseUiOutput(text) {
   const results = [];
   for (const raw of stripAnsi(text).split(/\r?\n/)) {
-    const m = /^\[VERIFIER\] (PASS|FAIL) (.+?)(?: :: .*)?$/.exec(raw.trim());
+    const m = /^\[VERIFIER\] (PASS|FAIL) (.+?)(?: :: (.*))?$/.exec(raw.trim());
     if (m) {
       const ok = m[1] === 'PASS';
-      results.push({ name: m[2].trim(), ok, skipped: false, failureKind: ok ? null : 'assertion' });
+      const detail = m[3] ?? '';
+      results.push({ name: m[2].trim(), ok, skipped: false, failureKind: ok ? null : classifyUiFailure(detail), detail });
     }
   }
   return { results };
+}
+
+/**
+ * Parse per-file result lines of a vitest run (`ng test --watch=false`):
+ *   ✓  frontend  src/app/app.spec.ts (2 tests) 32ms
+ * Returns a map: { "src/app/app.spec.ts": 2, ... }.
+ */
+export function parseVitestFileTests(text) {
+  const out = {};
+  for (const raw of stripAnsi(text).split(/\r?\n/)) {
+    const m = /([A-Za-z0-9_\-./\\]+\.spec\.ts)\s+\((\d+)\s+tests?\)/.exec(raw);
+    if (m) {
+      const file = m[1].replace(/\\/g, '/');
+      out[file] = (out[file] ?? 0) + Number(m[2]);
+    }
+  }
+  return out;
 }
 
 /** Parse the vitest summary block printed by `ng test --watch=false`. */
@@ -125,7 +161,8 @@ export function parseVitestSummary(text) {
  * @param {'baseline'|'solution'|'submission'} input.mode
  * @param {object|null} input.api     { results, summary, plan, runner: { exitCode, signal, error } } or null when skipped
  * @param {object|null} input.ui      { results, summary, runner: { exitCode, signal, error } } or null when skipped
- * @param {object|null} input.unit    { results } — the workspace's own unit tests (must always pass)
+ * @param {object|null} input.unit    { results, frontendTests } — the workspace's own unit tests
+ *                                    (the shipped ones must exist and pass; solver-added ones may exist but must pass)
  * @param {object} input.manifest     parsed manifest.json
  * @param {string[]} [input.infra]    infrastructure problems (build/start/parse failures)
  * @param {string[]} [input.skippedParts] e.g. ['ui'] when --skip-ui was used
@@ -204,18 +241,22 @@ export function evaluate({ mode, api, ui, unit, manifest, infra = [], skippedPar
     checkRunner('ui', ui);
 
     const vs = ui.summary;
-    const existingFe = manifest.unit?.frontendCount ?? 0;
+    // The workspace may legitimately contain extra solver-written unit tests: the UI run's vitest
+    // summary is checked against the number of workspace frontend tests that actually passed in
+    // the dedicated unit run (unit.frontendTests), falling back to the shipped count.
+    const workspaceFe =
+      unit && typeof unit.frontendTests === 'number' ? unit.frontendTests : (manifest.unit?.frontendCount ?? 0);
     if (!vs || !vs.tests) {
       reasons.push('ui: vitest summary ("Tests  N passed (N)") missing');
     } else {
       const uiPass = ui.results.filter((r) => r.ok).length;
       const uiFail = ui.results.length - uiPass;
-      const expectedTotal = manifest.ui.reg.length + manifest.ui.new.length + existingFe;
+      const expectedTotal = manifest.ui.reg.length + manifest.ui.new.length + workspaceFe;
       if (vs.tests.total !== expectedTotal) {
-        reasons.push(`ui: vitest summary total=${vs.tests.total}, expected ${expectedTotal} (${manifest.ui.reg.length + manifest.ui.new.length} verifier UI + ${existingFe} existing frontend unit tests)`);
+        reasons.push(`ui: vitest summary total=${vs.tests.total}, expected ${expectedTotal} (${manifest.ui.reg.length + manifest.ui.new.length} verifier UI + ${workspaceFe} workspace frontend unit tests)`);
       }
-      if ((vs.tests.passed ?? 0) !== uiPass + existingFe) {
-        reasons.push(`ui: vitest summary passed=${vs.tests.passed}, expected ${uiPass + existingFe} (verifier UI passes + existing frontend unit tests)`);
+      if ((vs.tests.passed ?? 0) !== uiPass + workspaceFe) {
+        reasons.push(`ui: vitest summary passed=${vs.tests.passed}, expected ${uiPass + workspaceFe} (verifier UI passes + ${workspaceFe} workspace frontend unit tests)`);
       }
       if ((vs.tests.failed ?? 0) !== uiFail) {
         reasons.push(`ui: vitest summary failed=${vs.tests.failed}, expected ${uiFail}`);
@@ -226,10 +267,21 @@ export function evaluate({ mode, api, ui, unit, manifest, infra = [], skippedPar
   }
 
   // ------------------------------------------------------------ workspace unit tests
+  // The shipped unit tests in manifest.unit.tests must exist (exactly once) and pass.
+  // A solver may add own unit tests: they are allowed, but they must pass as well.
   if (unit) {
-    checkSuite('unit', unit.results, manifest.unit.tests);
+    const required = manifest.unit?.tests ?? [];
+    for (const name of required) {
+      const c = unit.results.filter((r) => r.name === name).length;
+      if (c === 0) reasons.push(`unit: missing required test "${name}"`);
+      if (c > 1) reasons.push(`unit: duplicate required test "${name}" (x${c})`);
+    }
     for (const r of unit.results) {
-      if (!r.ok) reasons.push(`${mode}: existing unit test failed: "${r.name}"`);
+      if (r.skipped) reasons.push(`unit: test was skipped "${r.name}"`);
+      else if (!r.ok) {
+        const kind = required.includes(r.name) ? 'existing unit test failed' : 'added unit test failed';
+        reasons.push(`${mode}: ${kind}: "${r.name}"`);
+      }
     }
   } else {
     reasons.push('unit: existing unit test results missing');

@@ -11,12 +11,17 @@
  *   3. backend build broken -> NOT MET with an infra reason
  *   4. backend fails to start (crash in main.ts) -> baseline NOT MET (infra anomaly)
  *   5. regression broken (default pageSize 10 -> 20) -> baseline NOT MET
- *   6. reference solution applied: solution (full) passes with exit code 0
- *   7. all 29 results print PASS but the UI test runner exits non-zero -> NOT MET
+ *   6. a UI-NEW test dies with an unexpected TypeError instead of an assertion failure ->
+ *      baseline NOT MET (VERIFIER_SELFTEST_UI_TYPEERROR=1)
+ *   7. reference solution applied: solution (full) passes with exit code 0
+ *   8. a solver adds legal extra unit tests (backend + frontend) -> solution STILL passes (exit 0)
+ *   9. all results print PASS but the UI test runner exits non-zero -> NOT MET
  *      (VERIFIER_SELFTEST_UI_EXIT_NONZERO=1 makes the UI spec fail in afterAll)
- *   8. the test program prints every PASS mark and then dies -> NOT MET
+ *  10. the test program prints every PASS mark and then dies -> NOT MET
  *      (VERIFIER_SELFTEST_CRASH_AFTER_ALL_PASS=1 makes api.test.mjs exit(3) in its after() hook)
  *   then the workspace is restored (`git checkout -- workspace && git clean -fd workspace`).
+ *
+ * NOTE: --integration modifies and restores `workspace/`, so run it in a disposable clean clone.
  *
  * Exit code 0 = all self-tests passed.
  */
@@ -26,7 +31,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluate } from './lib.mjs';
+import { evaluate, parseUiOutput } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
@@ -60,24 +65,33 @@ function apiSet({ regOk = true, newOk = false, failKind = 'assertion', runner = 
   };
 }
 
-function uiSet({ regOk = true, newOk = false, runner = {} } = {}) {
+function uiSet({ regOk = true, newOk = false, failKind = 'assertion', runner = {}, extraFrontend = 0 } = {}) {
   const results = [];
   for (const n of manifest.ui.reg) results.push({ name: n, ok: regOk, skipped: false, failureKind: regOk ? null : 'assertion' });
-  for (const n of manifest.ui.new) results.push({ name: n, ok: newOk, skipped: false, failureKind: newOk ? null : 'assertion' });
+  for (const n of manifest.ui.new) results.push({ name: n, ok: newOk, skipped: false, failureKind: newOk ? null : failKind });
   const pass = results.filter((r) => r.ok).length;
-  const existing = manifest.unit.frontendCount;
+  const workspaceFe = manifest.unit.frontendCount + extraFrontend;
   const expectedExit = regOk && newOk ? 0 : 1;
   return {
     results,
-    summary: { tests: { total: results.length + existing, passed: pass + existing, failed: results.length - pass }, files: { total: 2, passed: 2, failed: 0 } },
+    summary: {
+      tests: {
+        total: results.length + workspaceFe,
+        passed: pass + workspaceFe,
+        failed: results.length - pass,
+      },
+      files: { total: 2 + (extraFrontend > 0 ? 1 : 0), passed: 2 + (extraFrontend > 0 ? 1 : 0), failed: 0 },
+    },
     runner: { exitCode: expectedExit, signal: null, error: null, ...runner },
   };
 }
 
-function unitSet({ ok = true } = {}) {
-  return {
-    results: manifest.unit.tests.map((n) => ({ name: n, ok, skipped: false, failureKind: ok ? null : 'assertion' })),
-  };
+function unitSet({ ok = true, extra = 0, frontendExtra = 0 } = {}) {
+  const results = manifest.unit.tests.map((n) => ({ name: n, ok, skipped: false, failureKind: ok ? null : 'assertion' }));
+  for (let i = 0; i < extra; i++) {
+    results.push({ name: `UNIT-BACKEND solver added unit test ${i + 1}`, ok: true, skipped: false, failureKind: null });
+  }
+  return { results, frontendTests: manifest.unit.frontendCount + frontendExtra };
 }
 
 const runEval = (over) => evaluate({ api: apiSet(), ui: uiSet(), unit: unitSet(), manifest, ...over });
@@ -239,12 +253,83 @@ check('solution: workspace unit test missing -> verdict false', () => {
   unit.results.pop();
   const ev = runEval({ ...solutionAll(), unit });
   assert.equal(ev.verdict, false);
-  assert.ok(ev.reasons.some((r) => r.includes('unit: missing test') || r.includes('unit: expected')));
+  assert.ok(
+    ev.reasons.some((r) => r.includes('unit: missing required test') || r.includes('unit: expected')),
+    ev.reasons.join('; '),
+  );
 });
 
 check('solution: unit results missing -> verdict false', () => {
   const ev = runEval({ ...solutionAll(), unit: null });
   assert.equal(ev.verdict, false);
+});
+
+// ---- solver-added unit tests are legal: they must pass, but must never cause a rejection by existing
+check('solution: solver adds extra passing unit tests (backend + frontend) -> verdict true', () => {
+  const ev = runEval({
+    ...solutionAll(),
+    unit: unitSet({ extra: 2, frontendExtra: 1 }),
+    ui: uiSet({ newOk: true, extraFrontend: 1 }),
+  });
+  assert.equal(ev.verdict, true, ev.reasons.join('; '));
+});
+
+check('solution: identical extra unit tests but the UI summary still uses the old count -> verdict false', () => {
+  const ev = runEval({
+    ...solutionAll(),
+    unit: unitSet({ extra: 2, frontendExtra: 1 }),
+    ui: uiSet({ newOk: true, extraFrontend: 0 }),
+  });
+  assert.equal(ev.verdict, false, 'the UI vitest summary must match the workspace tests that actually passed');
+  assert.ok(ev.reasons.some((r) => r.includes('vitest summary total')), ev.reasons.join('; '));
+});
+
+check('solution: a solver-added unit test fails -> verdict false', () => {
+  const unit = unitSet({ extra: 1 });
+  const last = unit.results[unit.results.length - 1];
+  last.ok = false;
+  last.failureKind = 'assertion';
+  const ev = runEval({ ...solutionAll(), unit });
+  assert.equal(ev.verdict, false);
+  assert.ok(ev.reasons.some((r) => r.includes('added unit test failed')), ev.reasons.join('; '));
+});
+
+check('solution: a solver-added unit test is skipped -> verdict false', () => {
+  const unit = unitSet({ extra: 1 });
+  const last = unit.results[unit.results.length - 1];
+  last.ok = false;
+  last.skipped = true;
+  const ev = runEval({ ...solutionAll(), unit });
+  assert.equal(ev.verdict, false);
+  assert.ok(ev.reasons.some((r) => r.includes('skipped')), ev.reasons.join('; '));
+});
+
+check('baseline: UI-NEW failure with a non-assertion error (TypeError) -> verdict false', () => {
+  const ui = uiSet({ failKind: 'other' });
+  const ev = runEval({ mode: 'baseline', ui });
+  assert.equal(ev.verdict, false, 'a TypeError is not an expected baseline failure');
+  assert.ok(ev.reasons.some((r) => r.includes('non-assertion')), ev.reasons.join('; '));
+});
+
+check('baseline: UI-NEW failure with an infrastructure error -> verdict false', () => {
+  const ev = runEval({ mode: 'baseline', ui: uiSet({ failKind: 'infra' }) });
+  assert.equal(ev.verdict, false);
+  assert.ok(ev.reasons.some((r) => r.includes('infrastructure error')), ev.reasons.join('; '));
+});
+
+check('parseUiOutput: classifies assertion / TypeError / infrastructure failures separately', () => {
+  const text = [
+    '[VERIFIER] PASS UI-REG ok',
+    '[VERIFIER] FAIL UI-NEW a :: AssertionError: expected null to be truthy',
+    '[VERIFIER] FAIL UI-NEW b :: TypeError: selftest: unexpected runtime TypeError in a new-feature UI test',
+    '[VERIFIER] FAIL UI-NEW c :: Error: ECONNREFUSED 127.0.0.1:1',
+  ].join('\n');
+  const { results } = parseUiOutput(text);
+  assert.equal(results.length, 4);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[1].failureKind, 'assertion', JSON.stringify(results[1]));
+  assert.equal(results[2].failureKind, 'other', JSON.stringify(results[2]));
+  assert.equal(results[3].failureKind, 'infra', JSON.stringify(results[3]));
 });
 
 check('partial run (--skip-ui) -> verdict false + partial true', () => {
@@ -389,6 +474,17 @@ if (integration) {
     }
   });
 
+  check('inject: a UI-NEW test fails with an unexpected TypeError (not an assertion) -> baseline NOT MET', () => {
+    const r = runVerifier(['--mode', 'baseline', '--target', workspace], { VERIFIER_SELFTEST_UI_TYPEERROR: '1' });
+    assert.ok(r.json, 'expected machine-readable result');
+    assert.equal(r.json.verdict, false, 'a non-assertion UI failure must not count as an expected baseline failure');
+    assert.ok(
+      r.json.reasons.some((x) => x.includes('non-assertion') && x.includes('UI-NEW')),
+      r.json.reasons.join('; '),
+    );
+    assert.notEqual(r.status, 0);
+  });
+
   // ---- solution-specific injections: apply the reference solution first, always restore afterwards
   const applied = spawnSync(process.execPath, [join(root, 'reference-solution', 'apply.mjs'), '--target', workspace], {
     cwd: root,
@@ -403,6 +499,50 @@ if (integration) {
         const r = runVerifier(['--mode', 'solution', '--target', workspace]);
         assert.equal(r.status, 0, `exit ${r.status}\n${r.stdout.slice(-1500)}`);
         assert.ok(r.json && r.json.verdict === true);
+      });
+
+      check('accept: a solver adds legal extra unit tests (backend + frontend) -> solution still passes (exit 0)', () => {
+        const beSpec = join(workspace, 'backend', 'src', 'tickets', 'solver_extra.spec.ts');
+        const feSpec = join(workspace, 'frontend', 'src', 'app', 'solver-extra.spec.ts');
+        writeFileSync(
+          beSpec,
+          [
+            "import { describe, expect, it } from 'vitest';",
+            '',
+            "describe('solver added unit tests', () => {",
+            "  it('adds a passing backend unit test', () => {",
+            '    expect(1 + 1).toBe(2);',
+            '  });',
+            '});',
+            '',
+          ].join('\n'),
+          'utf8',
+        );
+        writeFileSync(
+          feSpec,
+          [
+            "describe('solver added frontend specs', () => {",
+            "  it('adds a passing frontend spec', () => {",
+            '    expect(true).toBe(true);',
+            '  });',
+            '});',
+            '',
+          ].join('\n'),
+          'utf8',
+        );
+        try {
+          const r = runVerifier(['--mode', 'solution', '--target', workspace]);
+          assert.equal(r.status, 0, `extra passing unit tests must not be rejected\n${r.stdout.slice(-1500)}`);
+          assert.ok(r.json && r.json.verdict === true);
+          assert.ok(
+            r.json.results.some((x) => x.name.includes('adds a passing backend unit test')),
+            'the added backend unit test should be reported as a result',
+          );
+          assert.equal(r.json.workspaceFrontendTests, manifest.unit.frontendCount + 1);
+        } finally {
+          rmSync(beSpec, { force: true });
+          rmSync(feSpec, { force: true });
+        }
       });
 
       check('inject: all 33 results PASS but UI runner exits non-zero -> NOT MET', () => {

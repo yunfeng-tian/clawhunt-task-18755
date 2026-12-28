@@ -30,8 +30,10 @@
  *   - API TAP output must carry the plan line 1..N and a summary (# tests / # pass / # fail / cancelled /
  *     skipped / todo) that is consistent with the parsed results and with verifier/manifest.json;
  *   - the vitest summary of the UI run must match (verifier UI results + the workspace's own frontend
- *     unit tests); the workspace's own unit tests are also run separately and must pass (backend via
- *     vitest --reporter=json, frontend via ng test before the verifier spec is copied in);
+ *     unit tests that actually passed); the workspace's own unit tests are also run separately and must
+ *     pass (backend via vitest --reporter=json, frontend via ng test before the verifier spec is copied in).
+ *     The shipped unit tests listed in manifest.unit.tests must exist and pass; a solver may ADD own unit
+ *     tests, and those must pass too (they never cause a rejection just for existing);
  *   - test names, groups and counts must match verifier/manifest.json exactly (no missing, no duplicates,
  *     no unexpected tests, no skipped/cancelled tests);
  *   - baseline mode requires every REG test to pass and every NEW test to fail with an assertion-style
@@ -44,7 +46,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { evaluate, parseTap, parseUiOutput, parseVitestSummary, stripAnsi } from './lib.mjs';
+import { evaluate, parseTap, parseUiOutput, parseVitestFileTests, parseVitestSummary, stripAnsi } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -133,40 +135,57 @@ function runUnitSuite(infra) {
   }
   rmSync(tmp, { recursive: true, force: true });
   if (beParsed) {
-    if (beParsed.numFailedTests !== 0) infra.push(`backend unit tests: ${beParsed.numFailedTests} failed`);
-    if (beParsed.numPendingTests || beParsed.numTodoTests) {
-      infra.push('backend unit tests contain skipped/todo tests');
-    }
     for (const tr of beParsed.testResults ?? []) {
       for (const a of tr.assertionResults ?? []) {
-        results.push({ name: `UNIT-BACKEND ${a.title}`, ok: a.status === 'passed', skipped: false, failureKind: a.status === 'passed' ? null : 'assertion' });
+        const passed = a.status === 'passed';
+        const skipped = a.status === 'skipped' || a.status === 'pending' || a.status === 'todo';
+        results.push({
+          name: `UNIT-BACKEND ${a.title}`,
+          ok: passed,
+          skipped,
+          failureKind: passed ? null : 'assertion',
+        });
       }
     }
   }
   if (be.status !== 0) infra.push(`backend unit test runner exited with code ${be.status}`);
   if (be.signal) infra.push(`backend unit test runner killed by signal ${be.signal}`);
 
-  // --- frontend: ng test with only the workspace's own specs (verifier spec is copied in later)
+  // --- frontend: ng test with only the workspace's own specs (verifier spec is copied in later).
+  // A solver may add extra *.spec.ts files: they must pass, and the shipped app.spec.ts must still
+  // exist with its original tests.
   const fe = run('npx', ['ng', 'test', '--watch=false'], { cwd: frontendDir, env: { ...process.env, CI: '1' } });
-  const feSummary = parseVitestSummary(stripAnsi(fe.stdout) + '\n' + stripAnsi(fe.stderr));
+  const feRaw = stripAnsi(fe.stdout) + '\n' + stripAnsi(fe.stderr);
+  const feSummary = parseVitestSummary(feRaw);
+  const feFiles = parseVitestFileTests(feRaw);
   const expectFe = manifest.unit.frontendCount;
+  const shippedSpec = manifest.unit.frontendSpec;
+  const shippedSpecTests = Object.entries(feFiles)
+    .filter(([file]) => file.endsWith(shippedSpec))
+    .reduce((n, [, count]) => n + count, 0);
+  const feTotal = feSummary.tests?.total ?? 0;
+  const fePassed = feSummary.tests?.passed ?? 0;
   const feOk =
     fe.status === 0 &&
     !!feSummary.tests &&
-    feSummary.tests.total === expectFe &&
-    (feSummary.tests.passed ?? 0) === expectFe &&
+    feTotal >= expectFe &&
+    fePassed === feTotal &&
     (feSummary.tests.failed ?? 0) === 0 &&
     (feSummary.tests.skipped ?? 0) === 0 &&
-    (feSummary.tests.todo ?? 0) === 0;
+    (feSummary.tests.todo ?? 0) === 0 &&
+    shippedSpecTests >= expectFe;
   if (!feOk) {
     infra.push(
-      `frontend existing unit tests: expected ${expectFe} passed, got ` +
-        `${JSON.stringify(feSummary.tests)} (exit code ${fe.status})`,
+      `frontend existing unit tests: expected ${expectFe} shipped tests in ${shippedSpec} to pass ` +
+        `(saw ${shippedSpecTests}), summary=${JSON.stringify(feSummary.tests)} (exit code ${fe.status})`,
     );
   }
   results.push({ name: 'UNIT-FRONTEND existing unit tests', ok: feOk, skipped: false, failureKind: feOk ? null : 'assertion' });
 
-  return { results };
+  // Number of workspace frontend tests that actually passed (used to check the UI vitest summary,
+  // so that a solver's additional passing specs are accepted).
+  const frontendTests = feOk ? fePassed : Math.max(feTotal, 0);
+  return { results, frontendTests };
 }
 
 // ---------------------------------------------------------------- backend API suite
@@ -346,6 +365,7 @@ if (jsonOut) {
         runners: { api: api?.runner ?? null, ui: ui?.runner ?? null },
         tapSummary: api?.summary ?? null,
         uiSummary: ui?.summary ?? null,
+        workspaceFrontendTests: unit?.frontendTests ?? null,
         results: allResults,
       },
       null,

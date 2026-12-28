@@ -48,6 +48,7 @@
       "UNIT-BACKEND creates, updates, comments and deletes a ticket",
       "UNIT-FRONTEND existing unit tests"
     ],
-    "frontendCount": 2
+    "frontendCount": 2,
+    "frontendSpec": "src/app/app.spec.ts"
   }
 }

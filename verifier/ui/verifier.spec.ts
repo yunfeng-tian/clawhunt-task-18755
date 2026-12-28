@@ -18,8 +18,11 @@ import { afterAll } from 'vitest';
 import { TicketDetailComponent } from '../ticket-detail/ticket-detail';
 import { TicketListComponent } from '../ticket-list/ticket-list';
 
-// Self-test hook (used only by verifier/selftest.mjs): every [VERIFIER] line is printed as PASS,
-// then the test runner fails after the last test — the verifier must reject that run.
+// Self-test hooks (used only by verifier/selftest.mjs, never set during a normal run):
+//   VERIFIER_SELFTEST_UI_EXIT_NONZERO=1 -> every [VERIFIER] line is printed as PASS, then the test
+//       runner fails after the last test — the verifier must reject that run.
+//   VERIFIER_SELFTEST_UI_TYPEERROR=1 -> every UI-NEW test dies with an unexpected TypeError instead
+//       of an assertion failure (baseline must reject it as a non-assertion failure).
 afterAll(() => {
   const env = ((globalThis as any).process?.env ?? {}) as Record<string, string | undefined>;
   if (env['VERIFIER_SELFTEST_UI_EXIT_NONZERO'] === '1') {
@@ -34,10 +37,18 @@ function report(name: string, ok: boolean, detail = ''): void {
 
 async function verify(name: string, fn: () => Promise<void> | void): Promise<void> {
   try {
+    const env = ((globalThis as any).process?.env ?? {}) as Record<string, string | undefined>;
+    if (env['VERIFIER_SELFTEST_UI_TYPEERROR'] === '1' && name.startsWith('UI-NEW')) {
+      // Self-test hook only (verifier/selftest.mjs): make a new-feature UI test die with an
+      // unexpected runtime error instead of an assertion failure.
+      throw new TypeError('selftest: unexpected runtime TypeError in a new-feature UI test');
+    }
     await fn();
     report(name, true);
   } catch (e) {
-    report(name, false, (e as Error)?.message ?? String(e));
+    const err = e as Error;
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(e);
+    report(name, false, detail);
     throw e;
   }
 }
@@ -128,38 +139,32 @@ function expectBulkBody(req: { request: { body: any } }, ids: number[], status: 
 }
 
 /**
- * Drain every ticket-mutating request the component issues (bulk-status or PATCH /tickets/:id),
- * apply it to the local `status` model and flush a plausible response.
- * Works whether the implementation sends requests serially (one after the other) or in parallel.
+ * Drain the undo requests the component issues. Per TASK.md (F5 item 3) the undo goes through the
+ * documented bulk-status contract: `POST /api/tickets/bulk-status` with `{ ids, status }` (once per
+ * original-status group when the tickets had different original statuses). Requests may be sent
+ * serially (one after the other) or in parallel — both are accepted; per-ticket PATCH is NOT part of
+ * the undo contract. Each request is applied to the local `status` model and flushed.
  * Returns how many requests were handled.
  */
 function drainTicketMutations(http: HttpTestingController, status: Record<number, string>): number {
   let handled = 0;
   for (let round = 0; round < 30; round++) {
-    const reqs = http.match(
-      (r) =>
-        (r.url === '/api/tickets/bulk-status' && r.method === 'POST') ||
-        (/^\/api\/tickets\/\d+$/.test(r.url) && r.method === 'PATCH'),
-    );
+    const reqs = http.match((r) => r.url === '/api/tickets/bulk-status' && r.method === 'POST');
     if (reqs.length === 0) break;
     for (const req of reqs) {
       handled += 1;
       const body = req.request.body ?? {};
-      if (req.request.url === '/api/tickets/bulk-status') {
-        const ids: number[] = Array.isArray(body.ids) ? body.ids.map((x: unknown) => Number(x)) : [];
-        const updated = ids.filter((id) => status[id] !== undefined && status[id] !== body.status);
-        const unchanged = ids.filter((id) => status[id] === body.status);
-        const notFound = ids.filter((id) => status[id] === undefined);
-        for (const id of ids) {
-          if (status[id] !== undefined) status[id] = body.status;
-        }
-        req.flush({ updated, unchanged, notFound });
-      } else {
-        const id = Number(req.request.url.split('/').pop());
-        const prev = status[id];
-        if (body.status !== undefined) status[id] = body.status;
-        req.flush({ ...ticket(id, `T${id}`, status[id] ?? prev ?? 'open'), comments: [], history: [] });
+      expect(Array.isArray(body.ids), 'undo must POST /api/tickets/bulk-status with { ids, status }').toBe(true);
+      expect(body.ids.length, 'undo bulk-status ids must not be empty').toBeGreaterThan(0);
+      expect(['open', 'in_progress', 'done']).toContain(body.status);
+      const ids: number[] = body.ids.map((x: unknown) => Number(x));
+      const updated = ids.filter((id) => status[id] !== undefined && status[id] !== body.status);
+      const unchanged = ids.filter((id) => status[id] === body.status);
+      const notFound = ids.filter((id) => status[id] === undefined);
+      for (const id of ids) {
+        if (status[id] !== undefined) status[id] = body.status;
       }
+      req.flush({ updated, unchanged, notFound });
     }
   }
   return handled;
@@ -347,9 +352,9 @@ describe('verifier: new features (UI-NEW)', () => {
 
       expect((root().querySelector('[data-testid="bulk-result"]') as HTMLElement).textContent).toContain('已更新 2');
 
-      // ---- undo: tickets had DIFFERENT original statuses. The implementation may use serial or
-      // parallel requests (bulk-status per group, or per-ticket PATCH); the outcome is judged by the
-      // restored statuses in the model above.
+      // ---- undo: tickets had DIFFERENT original statuses. TASK.md F5 item 3: the undo restores the
+      // previous statuses through POST /api/tickets/bulk-status (one call per original-status group is
+      // fine); serial or parallel requests are both accepted, the restored statuses decide.
       const undoBtn = root().querySelector('[data-testid="bulk-undo"]') as HTMLButtonElement;
       expect(undoBtn).toBeTruthy();
       expect(undoBtn.disabled).toBe(false);
@@ -358,7 +363,11 @@ describe('verifier: new features (UI-NEW)', () => {
       fixture.detectChanges();
 
       const handled = drainTicketMutations(http, status);
-      expect(handled, 'undo must issue at least one status-changing request').toBeGreaterThan(0);
+      expect(handled, 'undo must issue at least one POST /api/tickets/bulk-status').toBeGreaterThan(0);
+      expect(
+        http.match((r) => /^\/api\/tickets\/\d+$/.test(r.url) && r.method === 'PATCH').length,
+        'undo must use the bulk-status contract instead of per-ticket PATCH',
+      ).toBe(0);
       await fixture.whenStable();
       fixture.detectChanges();
 
